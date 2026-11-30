@@ -973,6 +973,7 @@ async def ws_get_diagnostics(
         "active_zone_id": coordinator.zone_manager.active_zone_id,
         "active_zone_name": coordinator.zone_manager.active_zone.name if coordinator.zone_manager.active_zone else None,
         "zones": zones,
+        "rooms": coordinator.rooms,
         "features": {
             "heat_pump_detected": coordinator.is_heat_pump,
             "outdoor_temp": coordinator._outdoor_temp,
@@ -1161,6 +1162,7 @@ async def ws_get_config(
             "heat_cool_min_gap": coordinator.heat_cool_min_gap,
             "suggest_season_switch": coordinator.suggest_season_switch,
             "season_conditions_hours": coordinator.season_conditions_hours,
+            "rooms": coordinator.rooms,
         },
     )
 
@@ -1185,6 +1187,15 @@ async def ws_get_config(
         vol.Optional("cool_lockout_temp"): vol.All(vol.Coerce(float), vol.Range(min=30, max=70)),
         vol.Optional("heat_cool_settle_days"): vol.All(vol.Coerce(float), vol.Range(min=1, max=30)),
         vol.Optional("heat_cool_min_gap"): vol.All(vol.Coerce(float), vol.Range(min=0, max=10)),
+        vol.Optional("rooms"): vol.All([
+            vol.Schema({
+                vol.Required("name"): vol.All(str, vol.Length(min=1, max=40)),
+                vol.Required("temp"): str,
+                vol.Optional("humidity"): str,
+                vol.Optional("fallback"): str,
+                vol.Optional("fallback_label"): str,
+            })
+        ], vol.Length(max=12)),
     }
 )
 @websocket_api.async_response
@@ -1223,7 +1234,7 @@ async def ws_set_config(
     # Persist applicable keys to config_entry.data
     config_keys = {
         "temp_min", "temp_max", "away_temp", "manual_override_minutes",
-        "outdoor_temp_sensor",
+        "outdoor_temp_sensor", "rooms",
     }
     entry_updates = {k: v for k, v in updates.items() if k in config_keys}
     if entry_updates:
