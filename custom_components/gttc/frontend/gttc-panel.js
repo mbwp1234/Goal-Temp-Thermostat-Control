@@ -136,6 +136,16 @@ class GttcPanel extends HTMLElement {
     this._showVacationModal = false;
   }
 
+  /* HA sets `narrow` on a phone-sized screen. A custom panel gets no HA bar
+     above it, so on a phone the panel draws HA's sidebar button itself. */
+  set narrow(v) {
+    v = !!v;
+    if (v === this._narrow) return;
+    this._narrow = v;
+    if (this._schedule) this._render();
+  }
+  get narrow() { return !!this._narrow; }
+
   set hass(hass) {
     this._hass = hass;
     this.toggleAttribute("dark", !!hass?.themes?.darkMode);
@@ -297,6 +307,7 @@ class GttcPanel extends HTMLElement {
       <style>${this._styles()}</style>
       <div class="panel">
         <header class="header">
+          ${this._narrow ? `<button class="hd-menu" id="hdMenuBtn" type="button" aria-label="Menu"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>` : ""}
           <div class="header-left">
             <div class="hd-eyebrow">${this._headerEyebrow()}</div>
             <h1>Climate</h1>
@@ -779,6 +790,13 @@ class GttcPanel extends HTMLElement {
 
   _attachListeners() {
     const root = this.shadowRoot;
+
+    // HA's own ha-menu-button fires exactly this; HA opens the sidebar drawer.
+    this._addClick("hdMenuBtn", () => {
+      const ev = new Event("hass-toggle-menu", { bubbles: true, composed: true });
+      ev.detail = {};
+      this.dispatchEvent(ev);
+    });
 
     // Season strip
     this._addClick("seasonHeatBtn", () => this._setSeason("heating"));
@@ -5537,6 +5555,11 @@ class GttcPanel extends HTMLElement {
       .st-sheet .set-warn { font-size: 13px; font-weight: 600; color: #9a3412; background: #fdf0e4; border-radius: 12px; padding: 10px 12px; }
       .st-sheet .set-row-dirty .set-text label::after { content: " •"; color: #ea580c; }
       .st-sheet .save-bar { position: static; margin: 12px 0 0; border-radius: 16px; }
+      /* Sidebar button, phones only: the title moves over beside it. */
+      .hd-menu { flex: none; align-self: center; width: 40px; height: 40px; margin: 0 12px 0 -4px; border-radius: 20px; border: 0; padding: 0;
+        display: grid; place-items: center; cursor: pointer; color: var(--primary-text);
+        background: color-mix(in srgb, var(--primary-text) 7%, transparent); }
+      .hd-menu + .header-left { flex: 1; min-width: 0; }
     `;
   }
 }
