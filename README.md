@@ -42,10 +42,10 @@ A zone-aware thermostat integration for Home Assistant (HACS). GTTC steers your 
 
 A **Climate** entry appears in the sidebar:
 
-- **Now** — the zone temperature on a dial with the goal as its handle, − / + to hold, Heat · Both · Cool · Off, the plan, room and pause, every room's temperature, today's plan, and boosts
+- **Now** — the zone temperature on a dial zoomed to the goal, − / + to hold, Heat · Heat·Cool · Cool · Off, the plan (Home · Away · Sleep), each zone's temperature, today's plan, and every room on one 24-hour chart. The chart pins at the top while the room list scrolls under it; the row passing beneath lights its own line
 - **Schedule** — every plan, the week as colour bars, and a sheet to edit a block; each save is one undo step
-- **History** — heating/cooling time per day against the outside temperature, by week or by year; tap a chart to read it
-- **Settings** — goals, range, hold length, the season switch, rooms, windows and the outdoor sensor
+- **History** — heating/cooling time per day against the outside temperature, by week or by year, and inside against outside over the last 24 hours; tap a chart to read it
+- **Settings** — goals, range, hold length, the season switch, zones, windows, the outdoor sensor, away-until-a-date, and the rooms drawn on Now (a temperature sensor each, humidity optional)
 
 ## Entities Created
 
