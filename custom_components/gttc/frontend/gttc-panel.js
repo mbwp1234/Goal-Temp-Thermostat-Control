@@ -221,8 +221,21 @@ class GttcPanel extends HTMLElement {
     this._render();
   }
 
+  connectedCallback() {
+    // The page scrolls, not the panel, so listen on the window in the capture
+    // phase: it hears the document's scroll whichever element owns it.
+    if (!this._scrollH) this._scrollH = () => this._onScroll();
+    window.addEventListener("scroll", this._scrollH, { capture: true, passive: true });
+    window.addEventListener("resize", this._scrollH, { passive: true });
+  }
+
   disconnectedCallback() {
     if (this._liveTimer) { clearTimeout(this._liveTimer); this._liveTimer = null; }
+    if (this._scrollH) {
+      window.removeEventListener("scroll", this._scrollH, { capture: true });
+      window.removeEventListener("resize", this._scrollH);
+    }
+    if (this._frameRaf) { cancelAnimationFrame(this._frameRaf); this._frameRaf = null; }
   }
 
   set panel(panel) {
@@ -337,6 +350,7 @@ class GttcPanel extends HTMLElement {
       </div>
     `;
     this._attachListeners();
+    this._nowFrame();
   }
 
   _headerEyebrow() {
@@ -1955,6 +1969,8 @@ class GttcPanel extends HTMLElement {
     this._addClick("saveAllBtn", () => this._saveSettings());
     this._addClick("discardAllBtn", () => { this._draft = {}; this._render(); });
 
+    this._attachRoomSettingsListeners();
+
     // ── Windows (immediate) ────────────────────────────────────────────────
     this._addClick("winAddBtn", async () => {
       const input = root.getElementById("winSensorInput");
@@ -2453,6 +2469,7 @@ class GttcPanel extends HTMLElement {
   _renderEntityDatalists() {
     return `
       <datalist id="dl-temp-sensors">${this._entityOptions("sensor", ["temperature"])}</datalist>
+      <datalist id="dl-hum-sensors">${this._entityOptions("sensor", ["humidity"])}</datalist>
       <datalist id="dl-window-sensors">${this._entityOptions("binary_sensor", ["window", "door", "opening", "garage_door"])}</datalist>
       <datalist id="dl-occ-sensors">${this._entityOptions("binary_sensor", ["occupancy", "motion", "presence"])}</datalist>
     `;
@@ -2945,24 +2962,71 @@ class GttcPanel extends HTMLElement {
     return out.length ? `<div class="nw-alerts">${out.join("")}</div>` : "";
   }
 
-  _nowPill(d) {
-    if (d.override_active) {
-      const m = Math.max(0, Math.round(d.override_remaining_minutes || 0));
-      const t = `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
-      return `<div class="nw-pill nw-pill-hold" title="${d.override_source === "physical" ? "Held at the thermostat" : "Your change"} · back to the plan in ${t}">
-        ${this._ic(d.override_source === "physical" ? "hand-back-right-outline" : "timer-outline")}<b>${t}</b>
-        <button class="nw-pill-x js-cancel-override" aria-label="Back to the plan">${this._ic("close")}</button></div>`;
+  // The Now page (v2.10.0) is the dashboard's Climate tab moved into the app:
+  // a dial zoomed to the band the house lives in, the goal under it, mode and
+  // plan as two segment rows, the floors, today's plan, then every room on one
+  // 24h chart. The chart pins at the top while the room list scrolls under it,
+  // and the row passing beneath lights its own line (_nowFrame).
+
+  _climateId() { return this._diagData?.entity_ids?.climate || "climate.gttc"; }
+
+  // A dot ON the track for the reading, a notch OUTSIDE it for each goal, so
+  // the two can sit 0.2° apart and both still read. Thirteen degrees end to
+  // end, centred on the goal: a tenth of a degree visibly moves the dot.
+  _nowGauge(o) {
+    const size = 300, stroke = 18, pad = 14;
+    const mid = o.lo != null ? (o.hi != null ? (o.lo + o.hi) / 2 : o.lo) : (o.cur != null ? o.cur : 70);
+    const LO = Math.floor(mid - 6), HI = LO + 13;
+    const c = size / 2, r = c - stroke / 2 - pad;
+    const cl = v => Math.max(0, Math.min(1, v));
+    const ang = v => -120 + cl((v - LO) / (HI - LO)) * 240;
+    const P = (a, rr) => { const t = a * Math.PI / 180; return [c + rr * Math.sin(t), c - rr * Math.cos(t)]; };
+    const f = n => n.toFixed(1);
+    const arc = (a0, a1) => { const [x0, y0] = P(a0, r), [x1, y1] = P(a1, r); return `M${f(x0)} ${f(y0)} A${r} ${r} 0 ${a1 - a0 > 180 ? 1 : 0} 1 ${f(x1)} ${f(y1)}`; };
+    const col = o.mode === "cool" ? "var(--gt-cool)" : "var(--gt-heat)";
+    const id = "nwg" + Math.random().toString(36).slice(2, 8);
+    let s = `<svg viewBox="0 0 ${size} ${size}" class="nw-gauge" aria-hidden="true">
+      <defs><linearGradient id="${id}" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="${col}" stop-opacity=".45"/><stop offset="1" stop-color="${col}"/></linearGradient></defs>
+      <path d="${arc(-120, 120)}" fill="none" stroke="var(--gt-track)" stroke-width="${stroke}" stroke-linecap="round"/>`;
+    if (o.cur != null && o.mode !== "off") s += `<path d="${arc(-120, Math.max(-119, ang(o.cur)))}" fill="none" stroke="url(#${id})" stroke-width="${stroke}" stroke-linecap="round" opacity="${o.active ? 1 : .85}"/>`;
+    for (let v = LO; v <= HI; v++) {
+      const a = ang(v), major = v % 5 === 0;
+      const [x1, y1] = P(a, r - stroke / 2 - 5), [x2, y2] = P(a, r - stroke / 2 - (major ? 13 : 8));
+      s += `<line x1="${f(x1)}" y1="${f(y1)}" x2="${f(x2)}" y2="${f(y2)}" stroke="var(--secondary-text)" stroke-width="${major ? 2 : 1.2}" stroke-linecap="round" opacity="${major ? .7 : .35}"/>`;
     }
-    const WHY = {
-      schedule: "calendar-blank-outline", cool_lockout: "calendar-blank-outline", occupancy_away: "home-export-outline",
-      vacation: "airplane", precondition: "weather-sunset-up", tou_adjustment: "lightning-bolt", heat_pump_step: "heat-pump-outline",
-      fan_precool: "fan", window_open: "window-open-variant", overheat: "snowflake-alert", warm_zone: "thermometer-high",
+    [[LO, -120], [HI, 120]].forEach(([v, a]) => { const [tx, ty] = P(a, r); s += `<text x="${f(tx)}" y="${f(ty + stroke + 13)}" text-anchor="middle" class="ax">${v}°</text>`; });
+    const notch = (v, fill) => {
+      const ga = ang(v), [n1x, n1y] = P(ga, r + stroke / 2 + 3), [n2x, n2y] = P(ga - 4, r + stroke / 2 + 12), [n3x, n3y] = P(ga + 4, r + stroke / 2 + 12);
+      return `<path d="M${f(n1x)} ${f(n1y)} L${f(n2x)} ${f(n2y)} L${f(n3x)} ${f(n3y)} Z" fill="${fill}"/>`;
     };
-    const r = d.hvac_action_reason;
-    const e = d.current_entry;
-    const onPlan = r === "schedule" || r === "cool_lockout" || !r;
-    const txt = onPlan ? (e ? this._short12(this._endMin(e.time_end)) : "Plan") : this._reasonLabel(r);
-    return `<button class="nw-pill" data-goto="schedule" title="${this._goalWhy(d)}">${this._ic(WHY[r] || "calendar-blank-outline")}<b>${txt}</b></button>`;
+    if (o.mode !== "off" && o.lo != null) {
+      if (o.hi != null) s += notch(o.lo, "var(--gt-heat)") + notch(o.hi, "var(--gt-cool)");
+      else s += notch(o.lo, col);
+    }
+    if (o.cur != null) {
+      const [ix, iy] = P(ang(o.cur), r);
+      s += `<circle cx="${f(ix)}" cy="${f(iy)}" r="${f(stroke * .62)}" fill="var(--card-bg)" stroke="var(--primary-text)" stroke-width="${f(Math.max(2.5, stroke * .3))}"/>`;
+    }
+    return s + `</svg>`;
+  }
+
+  // Which plan the climate entity offers, and which it is on. A tap reads its
+  // own choice for 12s or until GTTC agrees, so a second tap is not a no-op.
+  _nowPlans() {
+    const a = this._hass?.states?.[this._climateId()]?.attributes || {};
+    const list = (a.preset_modes || []).filter(m => m && m !== "None" && m !== "none");
+    const o = this._planOpt;
+    if (o && (Date.now() > o.until || o.mode === a.preset_mode)) this._planOpt = null;
+    return { list, cur: this._planOpt ? this._planOpt.mode : a.preset_mode };
+  }
+
+  _nowHold(d) {
+    if (!d.override_active) return "";
+    const m = Math.max(0, Math.round(d.override_remaining_minutes || 0));
+    const left = m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`;
+    return `<div class="nw-hold">${this._ic(d.override_source === "physical" ? "hand-back-right-outline" : "timer-outline")}
+      <b>${d.override_source === "physical" ? "Thermostat hold" : "Hold"} · ${left} left</b>
+      <button class="nw-holdx js-cancel-override" aria-label="Back to the plan">${this._ic("close")}</button></div>`;
   }
 
   _renderNowTab() {
@@ -2970,62 +3034,55 @@ class GttcPanel extends HTMLElement {
     if (!d) return `<div class="status-loading"><ha-icon icon="mdi:loading"></ha-icon> Loading…</div>`;
     const s = this._schedule;
     const g = this._nowGoal(d);
+    const cur = d.current_temp != null ? Number(d.current_temp) : null;
     const act = g.off ? "off" : d.hvac_action;
-    const dial = this._dialSVG({ lo: g.lo, hi: g.hi, cur: d.current_temp, min: s.temp_min, max: s.temp_max,
-      mode: g.mode, act, room: d.active_zone_name, sel: this._dialSel || "lo" });
     const mode = d.hvac_mode === "off" ? "off" : this._isHeatCool() ? "heat_cool" : this._isCooling() ? "cool" : "heat";
-    const M = [["heat", "fire", "Heat"], ["heat_cool", "sun-snowflake-variant", "Both"], ["cool", "snowflake", "Cool"], ["off", "power", "Off"]];
+    const M = [["heat", "Heat"], ["heat_cool", "Heat·Cool"], ["cool", "Cool"], ["off", "Off"]];
     const zones = d.zones || [];
-    const w = d.windows || {};
-    const plan = s.active_preset ? this._planLabel(s.active_preset) : "Base";
     const dot = t => t != null ? `<i class="nw-dot" style="background:${tempColor(t, s.temp_min, s.temp_max)}"></i>` : "";
     const t1 = v => v != null ? `${v.toFixed(1)}°` : `<span class="dim">—</span>`;
     const outdoor = d.features?.outdoor_temp;
+    const half = v => Math.round(v * 2) / 2;
+    const sel = this._dialSel || "lo";
+    const goal = g.off ? "Off" : g.lo == null ? "—"
+      : g.band ? `<span class="nw-bend ${sel === "lo" ? "on" : ""}" data-dial-sel="lo" role="button">${half(g.lo)}</span>–<span class="nw-bend ${sel === "hi" ? "on" : ""}" data-dial-sel="hi" role="button">${half(g.hi)}</span>°`
+      : `${half(g.lo)}°`;
+    const { list: plans, cur: plan } = this._nowPlans();
+    const short = m => String(m).split(/\s+/)[0];
+    const gauge = this._nowGauge({ cur, lo: g.lo, hi: g.band ? g.hi : null, mode: g.mode, active: act === "heating" || act === "cooling" });
     return `
       <div class="nw">
         ${this._nowAlerts(d)}
         <div class="nw-cols">
-          <section class="card nw-dialcard">
-            ${dial}
-            <div class="nw-ctl">
-              <button class="nw-step" data-goal-step="-1" aria-label="Cooler" ${g.off ? "disabled" : ""}>${this._ic("minus")}</button>
-              ${this._nowPill(d)}
-              <button class="nw-step" data-goal-step="1" aria-label="Warmer" ${g.off ? "disabled" : ""}>${this._ic("plus")}</button>
-            </div>
-          </section>
-          <div class="nw-side">
-            <div class="card nw-modes" role="group" aria-label="Mode">
-              ${M.map(([k, ic, l]) => `<button class="nw-mode nw-mode-${k} ${k === mode ? "on" : ""}" data-hvac-mode="${k}" aria-pressed="${k === mode}">${this._ic(ic)}<span>${l}</span></button>`).join("")}
-            </div>
-            <div class="nw-tiles">
-              <button class="card nw-tile" data-goto="schedule">${this._ic("calendar-blank-outline")}<b>${plan}</b><span>Plan</span></button>
-              <button class="card nw-tile" id="nwRoomBtn" ${zones.length < 2 ? "disabled" : ""}>${this._ic("map-marker-outline")}<b>${d.active_zone_name || "—"}</b><span>Room</span></button>
-              <button class="card nw-tile" data-auto-toggle="windows" data-on="${w.manual_override ? 1 : 0}">${this._ic(w.manual_override ? "play-circle-outline" : "pause-circle-outline")}<b>${w.manual_override ? "Paused" : "Running"}</b><span>${w.manual_override ? "Resume" : "Pause"}</span></button>
-            </div>
+          <div class="nw-left">
+            <section class="card nw-dialcard">
+              <div class="nw-dial">${gauge}
+                <div class="nw-dialc"><b>${cur != null ? cur.toFixed(1) : "—"}<sup>°</sup></b><span>${d.active_zone_name || ""}</span></div>
+              </div>
+              <div class="nw-goalrow">
+                <button class="nw-step" data-goal-step="-1" aria-label="Cooler" ${g.off ? "disabled" : ""}>${this._ic("minus")}</button>
+                <div class="nw-goal nw-goal-${g.mode}"><b>${goal}</b><span>Goal</span></div>
+                <button class="nw-step" data-goal-step="1" aria-label="Warmer" ${g.off ? "disabled" : ""}>${this._ic("plus")}</button>
+              </div>
+              ${this._nowHold(d)}
+              <div class="nw-seg n${M.length}" role="group" aria-label="Mode">
+                ${M.map(([k, l]) => `<button class="nw-sb nw-sb-${k} ${k === mode ? "on" : ""}" data-hvac-mode="${k}" aria-pressed="${k === mode}">${l}</button>`).join("")}
+              </div>
+              ${plans.length > 1 ? `<div class="nw-seg n${plans.length}" role="group" aria-label="Plan">
+                ${plans.map(m => `<button class="nw-sb plan ${m === plan ? "on" : ""}" data-plan="${m}" aria-pressed="${m === plan}">${short(m)}</button>`).join("")}
+              </div>` : ""}
+            </section>
             <div class="nw-rooms">
               ${zones.map(z => `
                 <button class="card nw-room ${z.is_active ? "on" : ""}" data-now-zone="${z.id}" ${z.is_active ? "disabled" : ""}
-                        title="${z.is_active ? "The plan follows this room" : "Follow this room"}">
+                        title="${z.is_active ? "The plan follows this floor" : "Follow this floor"}">
                   <span>${z.name}</span><b>${dot(z.current_temp)}${t1(z.current_temp)}</b></button>`).join("")}
               <div class="card nw-room nw-out"><span>Outside</span><b>${dot(outdoor)}${t1(outdoor)}</b></div>
             </div>
             ${this._renderTodayStrip()}
-            ${this._renderNowActions(d)}
           </div>
+          <div class="nw-right">${this._nowRoomsBlock(g)}</div>
         </div>
-      </div>`;
-  }
-
-  _renderNowActions(d) {
-    const boosts = this._isHeatCool()
-      ? [{ id: "warm_up", big: "+1°", sub: "1h", cls: "tile-heat" }, { id: "cool_down", big: "−3°", sub: "1h", cls: "tile-cool" }]
-      : this._isCooling()
-      ? [{ id: "max_cool", big: "−4°", sub: "1½h", cls: "tile-cool" }, { id: "cool_down", big: "−3°", sub: "1h", cls: "tile-cool" }]
-      : [{ id: "boost", big: "+2°", sub: "1½h", cls: "tile-heat" }, { id: "warm_up", big: "+1°", sub: "1h", cls: "tile-heat" }];
-    return `
-      <div class="nw-acts">
-        ${boosts.map(b => `<button class="card nw-act ${b.cls} boost-btn" data-boost-type="${b.id}"><b>${b.big}</b><span>${b.sub}</span></button>`).join("")}
-        ${d.vacation_mode ? "" : `<button class="card nw-act" id="setVacationBtn">${this._ic("airplane")}<span>Away</span></button>`}
       </div>`;
   }
 
@@ -3033,7 +3090,7 @@ class GttcPanel extends HTMLElement {
     const today = this._todayKey();
     const entries = this._getEntriesForDay(today);
     return `
-      <section class="card now-today" aria-label="Today">
+      <section class="card now-today" aria-label="Today" data-goto="schedule" role="button">
         <div class="week-row-timeline today-timeline">
           ${this._renderTimelineBlocks(entries, today, true)}
           <div class="now-line" style="left:${this._nowPercent()}%"></div>
@@ -3045,6 +3102,171 @@ class GttcPanel extends HTMLElement {
       </section>`;
   }
 
+  // ── Rooms ─────────────────────────────────────────────────────────────────
+
+  // Each room as the panel draws it: the reading, where it came from, and a
+  // colour that is the same in the chart, the swatch and the sparkline.
+  _nowRooms() {
+    const st = this._hass?.states || {};
+    const num = id => { const x = st[id]; const v = x ? parseFloat(x.state) : NaN; return Number.isFinite(v) ? v : null; };
+    return (this._diagData?.rooms || []).map((r, i) => {
+      let t = num(r.temp), via = null;
+      if (t == null && r.fallback) {
+        const f = st[r.fallback];
+        const v = f ? parseFloat(f.attributes?.current_temperature ?? f.state) : NaN;
+        if (Number.isFinite(v)) { t = v; via = r.fallback_label || "thermostat"; }
+      }
+      const temp = st[r.temp];
+      return { r, i, t, via, hu: num(r.humidity), off: !temp || temp.state === "unavailable", col: `var(--rm${i % 6})` };
+    });
+  }
+
+  _roomPts(id, t0) {
+    const raw = (this._roomHist || {})[id];
+    if (!raw) return null;
+    const pts = raw.map(p => ({ t: new Date(p.last_changed || p.lu * 1000).getTime(), v: parseFloat(p.state ?? p.s) }))
+      .filter(p => Number.isFinite(p.v) && Number.isFinite(p.t) && (t0 == null || p.t >= t0));
+    return pts.length >= 2 ? pts : null;
+  }
+
+  _thin(pts, n) {
+    if (pts.length <= n) return pts;
+    const out = [], step = (pts.length - 1) / (n - 1);
+    for (let i = 0; i < n; i++) out.push(pts[Math.round(i * step)]);
+    return out;
+  }
+
+  // A room with no reading is hatched and one with no history is an empty
+  // box: a flat line through the middle would be a claim about the room.
+  _roomSpark(x, W, H) {
+    if (x.t == null) return `<span class="nw-spk hatch" style="width:${W}px;height:${H}px" role="img" aria-label="No reading"></span>`;
+    const pts = this._roomPts(x.r.temp);
+    if (!pts) return `<span class="nw-spk none" style="width:${W}px;height:${H}px" role="img" aria-label="No history"></span>`;
+    const p = this._thin(pts, 28), t0 = p[0].t, t1 = p[p.length - 1].t;
+    let lo = Math.min(...p.map(q => q.v)), hi = Math.max(...p.map(q => q.v));
+    if (hi - lo < 1) { const m = (hi + lo) / 2; lo = m - .5; hi = m + .5; }
+    const poly = p.map(q => `${((q.t - t0) / Math.max(1, t1 - t0) * (W - 4) + 2).toFixed(1)},${(H - 3 - (q.v - lo) / (hi - lo) * (H - 6)).toFixed(1)}`).join(" ");
+    return `<svg class="nw-spk" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true"><polyline fill="none" stroke="${x.col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${poly}"/></svg>`;
+  }
+
+  _roomChart(rooms, goal) {
+    const W = 340, H = 150, top = 10, bot = 124;
+    const now = Date.now(), t0 = now - 24 * 3600000;
+    const series = rooms.map(x => ({ x, pts: this._roomPts(x.r.temp, t0) })).filter(s => s.pts);
+    if (!series.length) return `<div class="nw-empty">${this._roomHistErr ? "History would not load" : this._roomHist ? "No history yet" : "Loading…"}</div>`;
+    const all = series.flatMap(s => s.pts.map(p => p.v)).concat(goal == null ? [] : [goal]);
+    let lo = Math.floor(Math.min(...all) - .5), hi = Math.ceil(Math.max(...all) + .5);
+    if (hi - lo < 4) { const m = (hi + lo) / 2; lo = Math.floor(m - 2); hi = Math.ceil(m + 2); }
+    const xx = t => Math.max(0, Math.min(1, (t - t0) / (now - t0))) * W, yy = v => top + (hi - v) / (hi - lo) * (bot - top);
+    let s = `<svg class="nw-chart" id="nwChart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Rooms over 24 hours">`;
+    for (let v = Math.ceil(lo); v <= hi; v += (hi - lo > 6 ? 2 : 1)) s += `<line x1="0" x2="${W}" y1="${yy(v).toFixed(1)}" y2="${yy(v).toFixed(1)}" class="gr"/><text x="${W}" y="${(yy(v) - 3).toFixed(1)}" text-anchor="end" class="ax">${v}</text>`;
+    if (goal != null) s += `<line x1="0" x2="${W}" y1="${yy(goal).toFixed(1)}" y2="${yy(goal).toFixed(1)}" class="goal"/>`;
+    series.forEach(({ x, pts }) => {
+      const p = this._thin(pts, 60), e = pts[pts.length - 1];
+      s += `<path class="ln r${x.i}" d="${p.map((q, i) => `${i ? "L" : "M"}${xx(q.t).toFixed(1)} ${yy(q.v).toFixed(1)}`).join("")}" fill="none" stroke="${x.col}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>`;
+      s += `<circle class="ev r${x.i}" cx="${xx(e.t).toFixed(1)}" cy="${yy(e.v).toFixed(1)}" r="4" fill="${x.col}" stroke="var(--card-bg)" stroke-width="2"/>`;
+    });
+    for (let k = 0; k <= 4; k++) {
+      const t = t0 + k * 6 * 3600000;
+      const l = new Date(t).toLocaleTimeString([], { hour: "numeric" }).replace(/\s?([AP])M/i, (a, b) => b.toLowerCase());
+      s += `<text x="${Math.min(W - 12, Math.max(4, xx(t))).toFixed(1)}" y="${H - 4}" text-anchor="${k === 0 ? "start" : k === 4 ? "end" : "middle"}" class="ax">${k === 4 ? "now" : l}</text>`;
+    }
+    return s + `</svg>`;
+  }
+
+  _nowRoomsBlock(g) {
+    const rooms = this._nowRooms();
+    if (!rooms.length) {
+      return `<button class="card nw-addrooms" data-open-rooms>${this._ic("chart-line")}<b>Rooms</b><span>Add the rooms to chart</span></button>`;
+    }
+    this._ensureRoomHist();
+    const goal = g.off || g.lo == null ? null : g.lo;
+    return `
+      <div class="nw-chartwrap">
+        <section class="card nw-chartcard" id="nwChartCard">
+          <div class="nw-ch-hd">${this._ic("chart-bell-curve-cumulative")}<b id="nwChartT">Rooms</b><span class="nw-chip" id="nwChartV">24h</span></div>
+          ${this._roomChart(rooms, goal)}
+        </section>
+        <div class="nw-roomlist">${rooms.map(x => `
+          <button class="nw-rrow" data-room="${x.i}" data-info="${x.r.temp}" style="--c:${x.col}">
+            <span class="sw${x.t == null ? " off" : ""}"></span>
+            <span class="nm">${x.r.name}<small>${x.via ? `via ${x.via}` : x.hu != null ? `${Math.round(x.hu)}% humidity` : x.t == null ? "not reporting" : "&nbsp;"}</small></span>
+            ${this._roomSpark(x, 64, 26)}
+            ${x.t == null ? `<span class="rv off">${x.off ? "offline" : "—"}</span>` : `<span class="rv">${x.t.toFixed(1)}°</span>`}
+          </button>`).join("")}</div>
+        <div class="nw-runway" id="nwRunway" aria-hidden="true"></div>
+      </div>`;
+  }
+
+  // One history call for every room plus the outside sensor (the History
+  // page's inside/out card rides on it). Five minutes between calls.
+  _ensureRoomHist(force) {
+    if (!this._hass) return;
+    const ids = [...new Set([...(this._diagData?.rooms || []).map(r => r.temp), this._diagData?.entity_ids?.outdoor_temp].filter(Boolean))];
+    if (!ids.length) return;
+    const key = ids.join(",");
+    if (!force && this._roomHistKey === key && Date.now() - (this._roomHistAt || 0) < 300000) return;
+    if (this._roomHistLoading) return;
+    this._roomHistLoading = true;
+    this._roomHistKey = key;
+    this._roomHistAt = Date.now();
+    const start = new Date(Date.now() - 26 * 3600000).toISOString();
+    const end = encodeURIComponent(new Date().toISOString());
+    this._hass.callApi("GET", `history/period/${start}?end_time=${end}&filter_entity_id=${ids.join(",")}&minimal_response=true&no_attributes=true`)
+      .then(res => {
+        const out = {};
+        (res || []).forEach(series => { if (series && series[0]) out[series[0].entity_id] = series; });
+        this._roomHist = out;
+        this._roomHistErr = false;
+      })
+      .catch(() => { this._roomHistErr = true; this._roomHist = this._roomHist || {}; })
+      .finally(() => { this._roomHistLoading = false; if (this._activeMainTab !== "settings") this._repaint(); });
+  }
+
+  // Scrolling: the room row under the pinned chart lights its line and names
+  // itself in the chart's header. Writes classes and text straight onto the
+  // nodes and never calls _render, so it can run on every scroll event.
+  _nowFrame() {
+    const root = this.shadowRoot;
+    if (!root || this._activeMainTab !== "now") return;
+    const chart = root.getElementById("nwChart"), card = root.getElementById("nwChartCard");
+    if (!card) return;
+    const rows = [...root.querySelectorAll(".nw-rrow")];
+    // Room to scroll: on the dashboard the inside/out card under the list let
+    // the last rows reach the pinned chart. Here the list ends the page, so a
+    // spacer gives the last row exactly enough travel to pass under it.
+    const run = root.getElementById("nwRunway");
+    if (run && rows.length) {
+      // At full scroll the last row's top should sit just under the chart.
+      const vh = window.innerHeight || 800;
+      const panel = root.querySelector(".panel");
+      const padB = panel ? parseFloat(getComputedStyle(panel).paddingBottom) || 0 : 0;
+      const stick = parseFloat(getComputedStyle(card).top) || 0;
+      const need = Math.max(0, Math.round(vh - padB - rows[rows.length - 1].offsetHeight - (stick + card.offsetHeight) - 10));
+      if (run.style.height !== need + "px") run.style.height = need + "px";
+    }
+    let act = this._hoverRoom != null ? String(this._hoverRoom) : null;
+    if (act == null) {
+      const cr = card.getBoundingClientRect();
+      const top = parseFloat(getComputedStyle(card).top) || 0;
+      const stuck = cr.top <= top + 14;
+      if (stuck) rows.forEach(r => { if (r.getBoundingClientRect().top <= cr.bottom + 30) act = r.dataset.room; });
+    }
+    rows.forEach(r => { const on = r.dataset.room === act; if (r.classList.contains("on") !== on) r.classList.toggle("on", on); });
+    if (chart) { if (act == null) chart.removeAttribute("data-act"); else chart.setAttribute("data-act", act); }
+    const row = act == null ? null : rows.find(r => r.dataset.room === act);
+    const t = root.getElementById("nwChartT"), v = root.getElementById("nwChartV");
+    const name = row ? row.querySelector(".nm").firstChild.textContent.trim() : "Rooms";
+    const val = row ? (row.querySelector(".rv") || {}).textContent || "24h" : "24h";
+    if (t && t.textContent !== name) t.textContent = name;
+    if (v && v.textContent !== val) v.textContent = val;
+  }
+
+  _onScroll() {
+    if (this._frameRaf) return;
+    this._frameRaf = requestAnimationFrame(() => { this._frameRaf = null; this._nowFrame(); });
+  }
+
   _attachNowListeners() {
     const root = this.shadowRoot;
     root.querySelectorAll("[data-goal-step]").forEach(b => b.addEventListener("click", () => this._stepGoal(Number(b.dataset.goalStep))));
@@ -3054,19 +3276,115 @@ class GttcPanel extends HTMLElement {
       b.disabled = true;
       this._setHvacMode(b.dataset.hvacMode);
     }));
-    root.querySelectorAll("[data-goto]").forEach(b => b.addEventListener("click", () => { this._activeMainTab = b.dataset.goto; this._render(); }));
-    this._addClick("nwRoomBtn", async () => {
-      const zones = this._diagData?.zones || [];
-      const i = zones.findIndex(z => z.is_active);
-      const next = zones[(i + 1) % zones.length];
-      if (!next || next.is_active) return;
+    root.querySelectorAll("[data-plan]").forEach(b => b.addEventListener("click", async () => {
+      const mode = b.dataset.plan;
+      if (this._nowPlans().cur === mode) return;
+      this._planOpt = { mode, until: Date.now() + 12000 };
+      this._render();
       try {
-        await this._hass.callWS({ type: "gttc/set_active_zone", zone_id: next.id });
-        await this._loadData();
-      } catch (err) { this._showToast(`Room not changed: ${err.message || err}`, "error"); }
+        await this._hass.callService("climate", "set_preset_mode", { entity_id: this._climateId(), preset_mode: mode });
+        setTimeout(() => this._refreshLive(), 1500);
+      } catch (err) {
+        this._planOpt = null;
+        this._showToast(`Plan not changed: ${err.message || err}`, "error");
+        this._render();
+      }
+    }));
+    root.querySelectorAll("[data-goto]").forEach(b => b.addEventListener("click", () => { this._activeMainTab = b.dataset.goto; this._render(); }));
+    root.querySelectorAll("[data-open-rooms]").forEach(b => b.addEventListener("click", () => {
+      this._activeMainTab = "settings"; this._setSheet = "chart"; this._loadSettingsData();
+    }));
+    root.querySelectorAll(".nw-rrow").forEach(r => {
+      r.addEventListener("click", () => this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: r.dataset.info }, bubbles: true, composed: true })));
+      // A pointer that can hover lights a room as it passes over its row.
+      r.addEventListener("pointerenter", e => { if (e.pointerType === "mouse") { this._hoverRoom = r.dataset.room; this._nowFrame(); } });
+      r.addEventListener("pointerleave", e => { if (e.pointerType === "mouse") { this._hoverRoom = null; this._nowFrame(); } });
     });
   }
 
+  // ── Inside and out (History) ──────────────────────────────────────────────
+
+  _histInOut() {
+    const d = this._diagData || {};
+    const outId = d.entity_ids?.outdoor_temp;
+    this._ensureRoomHist();
+    const now = Date.now(), t0 = now - 24 * 3600000;
+    const inside = (this._historyData || []).map(p => ({ t: new Date(p.last_changed || p.lu * 1000).getTime(), v: parseFloat(p.state ?? p.s) }))
+      .filter(p => Number.isFinite(p.v) && p.t >= t0);
+    const outside = outId ? (this._roomPts(outId, t0) || []) : [];
+    const key = (cls, name, v) => `<span class="io-key ${cls}"><i></i>${name}<b>${v == null ? "—" : Number(v).toFixed(1) + "°"}</b></span>`;
+    const inNow = d.current_temp, outNow = d.features?.outdoor_temp;
+    const head = (range) => `<div class="io-hd"><b class="hs-h">Inside and out</b>${range ? `<span class="nw-chip">${range}</span>` : ""}</div>
+      <div class="io-keys">${key("in", "Inside", inNow)}${key("out", "Outside", outNow)}</div>`;
+    if (inside.length < 2 && outside.length < 2) return `<section class="card hs-card">${head("")}<div class="nw-empty">${this._roomHistErr ? "History would not load" : "No history yet"}</div></section>`;
+    const all = [...inside, ...outside].map(p => p.v);
+    const lo = Math.floor(Math.min(...all)) - 1, hi = Math.ceil(Math.max(...all)) + 1;
+    const W = 340, H = 120;
+    const xx = t => (t - t0) / (now - t0) * W, yy = v => 6 + (hi - v) / (hi - lo) * (H - 12);
+    const path = pts => this._thin(pts, 90).map((p, i) => `${i ? "L" : "M"}${xx(p.t).toFixed(1)} ${yy(p.v).toFixed(1)}`).join("");
+    const area = (pts, cls) => pts.length < 2 ? "" : `<path class="io-a ${cls}" d="${path(pts)}L${xx(this._thin(pts, 90).slice(-1)[0].t).toFixed(1)} ${H}L${xx(this._thin(pts, 90)[0].t).toFixed(1)} ${H}Z"/><path class="io-l ${cls}" d="${path(pts)}"/>`;
+    const ax = [0, 1, 2, 3, 4].map(k => k === 4 ? "<span>now</span>"
+      : `<span>${new Date(t0 + k * 6 * 3600000).toLocaleTimeString([], { hour: "numeric" }).replace(/\s?([AP])M/i, (a, b) => b.toLowerCase())}</span>`).join("");
+    return `<section class="card hs-card">${head(`${lo + 1}–${hi - 1}°`)}
+      <svg class="io-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Inside and outside over 24 hours">${area(outside, "out")}${area(inside, "in")}</svg>
+      <div class="io-ax">${ax}</div></section>`;
+  }
+
+  // ── Settings: rooms on the Now chart ──────────────────────────────────────
+
+  _renderSettings_chart() {
+    const rooms = this._settingsData?.rooms || [];
+    return `
+      <p class="set-lede">Each room is one line on the Now chart. Changes apply immediately.</p>
+      <div class="win-sensor-list">
+        ${rooms.length === 0 ? `<div class="win-empty">No rooms yet.</div>` : rooms.map((r, i) => `
+          <div class="win-sensor-row">
+            <i class="rm-sw" style="background:var(--rm${i % 6})"></i>
+            <span class="win-sensor-id"><b>${r.name}</b><br>${r.temp}${r.humidity ? ` · ${r.humidity}` : ""}</span>
+            <span class="set-reading">${this._entityReading(r.temp)}</span>
+            <button class="win-remove-btn" data-room-up="${i}" title="Move up" ${i === 0 ? "disabled" : ""}><ha-icon icon="mdi:arrow-up"></ha-icon></button>
+            <button class="win-remove-btn" data-room-del="${i}" title="Remove"><ha-icon icon="mdi:close"></ha-icon></button>
+          </div>`).join("")}
+      </div>
+      <div class="rm-add">
+        <input class="win-input" id="rmName" type="text" placeholder="Name, e.g. Office" maxlength="40" autocomplete="off">
+        <input class="win-input" id="rmTemp" type="text" list="dl-temp-sensors" placeholder="Temperature sensor" spellcheck="false" autocomplete="off">
+        <input class="win-input" id="rmHum" type="text" list="dl-hum-sensors" placeholder="Humidity sensor (optional)" spellcheck="false" autocomplete="off">
+        <button class="btn btn-sm" id="rmAddBtn">Add room</button>
+      </div>`;
+  }
+
+  async _saveRooms(rooms) {
+    try {
+      await this._hass.callWS({ type: "gttc/set_config", rooms });
+      this._settingsData = { ...this._settingsData, rooms };
+      this._roomHistKey = null;
+      await this._loadData();
+    } catch (err) {
+      this._showToast(`Rooms not saved: ${err.message || err}`, "error");
+      this._render();
+    }
+  }
+
+  _attachRoomSettingsListeners() {
+    const root = this.shadowRoot;
+    const rooms = () => [...(this._settingsData?.rooms || [])];
+    root.querySelectorAll("[data-room-del]").forEach(b => b.addEventListener("click", () => {
+      const r = rooms(); r.splice(Number(b.dataset.roomDel), 1); this._saveRooms(r);
+    }));
+    root.querySelectorAll("[data-room-up]").forEach(b => b.addEventListener("click", () => {
+      const r = rooms(), i = Number(b.dataset.roomUp); if (i < 1) return;
+      [r[i - 1], r[i]] = [r[i], r[i - 1]]; this._saveRooms(r);
+    }));
+    this._addClick("rmAddBtn", () => {
+      const name = root.getElementById("rmName").value.trim();
+      const temp = root.getElementById("rmTemp").value.trim();
+      const hum = root.getElementById("rmHum").value.trim();
+      if (!name || !/^sensor\.[a-z0-9_]+$/.test(temp)) { this._showToast("A room needs a name and a sensor.", "error"); return; }
+      if (hum && !/^sensor\.[a-z0-9_]+$/.test(hum)) { this._showToast("That humidity sensor is not a sensor id.", "error"); return; }
+      this._saveRooms([...rooms(), hum ? { name, temp, humidity: hum } : { name, temp }]);
+    });
+  }
   // ── Schedule ──────────────────────────────────────────────────────────────
   // Plans as buttons with a colour bar; the whole week as seven colour bars on
   // a 6 AM → 6 AM axis; tap a block to edit it in a sheet. Which days an edit
@@ -3480,7 +3798,8 @@ class GttcPanel extends HTMLElement {
         ${this._histTile("thermometer", outdoor != null ? `${Math.round(outdoor)}°` : "—", "Outside")}
       </div>
       <section class="card hs-card"><b class="hs-h">24h</b>${this._hist24()}</section>
-      <section class="card hs-card"><b class="hs-h">7 days</b>${this._hist7(days, keys)}</section>`;
+      <section class="card hs-card"><b class="hs-h">7 days</b>${this._hist7(days, keys)}</section>
+      ${this._histInOut()}`;
   }
 
   _hist24() {
@@ -3815,6 +4134,7 @@ class GttcPanel extends HTMLElement {
       { id: "outside", label: "Outside", keys: ["outdoor_temp_sensor"] },
       { id: "zones", label: "Rooms", keys: [] },
       { id: "windows", label: "Windows", keys: [] },
+      { id: "chart", label: "Rooms on Now", keys: [] },
     ];
   }
 
@@ -3920,13 +4240,18 @@ class GttcPanel extends HTMLElement {
         <section class="card st-card st-rows" aria-label="Automatic">
           <div class="st-h">${this._ic("lightbulb-outline")}<b>Automatic</b></div>
           ${row("plan", "calendar-blank-outline", "Follow the plan", "Goals change on schedule", !!d.schedule_enabled, `data-auto-toggle="schedule" data-on="${d.schedule_enabled ? 1 : 0}"`)}
+          <div class="st-row">
+            <button class="st-rowb" ${d.vacation_mode ? `id="clearVacationBtn"` : `id="setVacationBtn"`}><span class="st-ri">${this._ic("airplane")}</span>
+              <span class="st-rt"><b>${d.vacation_mode ? "Away until " + new Date(d.vacation_mode.end_dt).toLocaleDateString([], { month: "short", day: "numeric" }) : "Away for a while"}</b><span>${d.vacation_mode ? "Tap to come home" : "Away goals until a date"}</span></span></button>
+          </div>
         </section>
         <section class="card st-card" aria-label="House">
           <div class="st-h">${this._ic("home-outline")}<b>House</b></div>
-          <div class="st-three">
+          <div class="st-three st-four">
             <button class="st-mt" data-set-open="zones">${this._ic("map-marker-outline")}<b>${zones.length}</b><span>Rooms</span></button>
             <button class="st-mt" data-set-open="windows">${this._ic("window-closed-variant")}<b>${(c("window_sensors") || []).length}</b><span>Windows</span></button>
             <button class="st-mt" data-set-open="outside">${this._ic("thermometer")}<b>${outdoor != null ? Math.round(outdoor) + "°" : "—"}</b><span>Outside</span></button>
+            <button class="st-mt" data-set-open="chart">${this._ic("chart-line")}<b>${(c("rooms") || []).length}</b><span>On Now</span></button>
           </div>
         </section>
       </div>
@@ -3987,6 +4312,7 @@ class GttcPanel extends HTMLElement {
       }
       case "zones": icon = "map-marker-outline"; body = this._renderSettingsZonesCard(this._settingsData); break;
       case "windows": icon = "window-closed-variant"; body = this._renderSettings_windows(); break;
+      case "chart": icon = "chart-line"; body = this._renderSettings_chart(); break;
       default: body = "";
     }
     return `
@@ -5560,6 +5886,96 @@ class GttcPanel extends HTMLElement {
         display: grid; place-items: center; cursor: pointer; color: var(--primary-text);
         background: color-mix(in srgb, var(--primary-text) 7%, transparent); }
       .hd-menu + .header-left { flex: 1; min-width: 0; }
+      /* ══ v2.10.0 — Now is the dashboard's Climate tab ═══════════════════ */
+      :host { --gt-track: #eceef1; --rm0: #7048e8; --rm1: #0c8599; --rm2: #5c940d; --rm3: #c2410c; --rm4: #d9822b; --rm5: #c2255c; }
+      :host([dark]) { --gt-track: #2a2e36; --rm0: #9775fa; --rm1: #3bc9db; --rm2: #a9e34b; --rm3: #ff8a50; --rm4: #ffb547; --rm5: #f06595; }
+      .nw-left, .nw-right { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+      .nw-dialcard { padding: 16px 16px 18px; gap: 14px; }
+      .nw-dial { position: relative; width: 100%; max-width: 320px; margin: 0 auto; }
+      .nw-gauge { display: block; width: 100%; height: auto; }
+      .nw-gauge .ax, .nw-chart .ax { font: 600 11px Inter, system-ui, sans-serif; fill: var(--secondary-text); }
+      .nw-dialc { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding-bottom: 4%; pointer-events: none; }
+      .nw-dialc b { font-size: 76px; font-weight: 300; letter-spacing: -0.04em; line-height: 1; }
+      .nw-dialc sup { font-size: 0.4em; font-weight: 400; vertical-align: super; margin-left: 1px; }
+      .nw-dialc span { margin-top: 8px; font-size: 12px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--secondary-text); }
+      .nw-goalrow { display: grid; grid-template-columns: 56px 1fr 56px; align-items: center; gap: 12px; width: 100%; }
+      .nw-goalrow .nw-step { width: 56px; height: 56px; }
+      .nw-goalrow .nw-step ha-icon { --mdc-icon-size: 24px; }
+      .nw-goal { display: flex; flex-direction: column; align-items: center; min-width: 0; }
+      .nw-goal b { font-size: 40px; font-weight: 300; letter-spacing: -0.03em; line-height: 1.1; color: var(--gt-heat); white-space: nowrap; }
+      .nw-goal-cool b { color: var(--gt-cool); }
+      .nw-goal-off b, .nw-goal-band b { color: var(--primary-text); }
+      .nw-goal span { font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--secondary-text); }
+      .nw-bend { cursor: pointer; border-radius: 8px; padding: 0 2px; }
+      .nw-bend[data-dial-sel="lo"] { color: var(--gt-heat); }
+      .nw-bend[data-dial-sel="hi"] { color: var(--gt-cool); }
+      .nw-bend.on { text-decoration: underline 3px; text-underline-offset: 7px; }
+      .nw-hold { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 4px 5px 4px 14px; border-radius: 16px;
+        background: #fdf0e4; color: #9a3412; }
+      :host([dark]) .nw-hold { background: #3a2417; color: #ffb48a; }
+      .nw-hold ha-icon { --mdc-icon-size: 18px; flex: none; }
+      .nw-hold b { flex: 1; font-size: 14px; font-weight: 700; }
+      .nw-holdx { width: 36px; height: 36px; flex: none; border-radius: 999px; border: 0; background: var(--card-bg); color: inherit;
+        display: grid; place-items: center; cursor: pointer; }
+      .nw-seg { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; width: 100%; padding: 4px; border-radius: 999px; background: var(--bg); box-sizing: border-box; }
+      .nw-sb { border: 0; background: none; height: 40px; border-radius: 999px; font: 600 14px Inter, system-ui, sans-serif; color: var(--secondary-text);
+        cursor: pointer; white-space: nowrap; padding: 0 6px; }
+      .nw-sb.on { background: var(--primary-text); color: var(--card-bg); }
+      .nw-sb-heat.on { background: var(--gt-heat); color: #fff; }
+      .nw-sb-cool.on { background: var(--gt-cool); color: #fff; }
+      .nw-sb.plan.on { background: var(--card-bg); color: var(--primary-text); box-shadow: 0 1px 4px rgba(21, 24, 29, 0.12); }
+      .nw-sb:disabled { opacity: 0.6; }
+      .now-today { cursor: pointer; }
+      .nw-chartwrap { position: relative; }
+      .nw-chartcard { position: sticky; top: 8px; z-index: 6; padding: 14px 16px 10px; box-shadow: 0 6px 22px rgba(21, 24, 29, 0.08); }
+      :host([dark]) .nw-chartcard { box-shadow: 0 6px 22px rgba(0, 0, 0, 0.4); }
+      .nw-ch-hd { display: flex; align-items: center; gap: 10px; }
+      .nw-ch-hd ha-icon { --mdc-icon-size: 20px; color: var(--gt-heat); }
+      .nw-ch-hd b { flex: 1; min-width: 0; font-size: 17px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .nw-chip { flex: none; font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: var(--bg); color: var(--secondary-text); }
+      .nw-chart { display: block; width: 100%; height: auto; margin-top: 8px; }
+      .nw-chart .gr { stroke: var(--primary-text); stroke-opacity: 0.07; }
+      .nw-chart .goal { stroke: var(--gt-heat); stroke-width: 1.5; stroke-dasharray: 2 5; stroke-linecap: round; }
+      .nw-chart .ln, .nw-chart .ev { transition: opacity 0.3s, stroke-width 0.3s; }
+      .nw-chart[data-act] .ln, .nw-chart[data-act] .ev { opacity: 0.14; }
+      ${[...Array(12).keys()].map(i => `.nw-chart[data-act="${i}"] .r${i}`).join(", ")} { opacity: 1; stroke-width: 3.2; }
+      .nw-roomlist { display: flex; flex-direction: column; gap: 6px; padding-top: 12px; }
+      .nw-rrow { display: grid; grid-template-columns: 10px minmax(0, 1fr) 64px 62px; align-items: center; gap: 12px; height: 72px; padding: 0 16px;
+        border: 0; border-radius: 22px; background: none; color: var(--primary-text); font: inherit; text-align: left; cursor: pointer; transition: background 0.3s, box-shadow 0.3s; }
+      .nw-rrow.on { background: var(--card-bg); box-shadow: 0 2px 12px rgba(21, 24, 29, 0.07); }
+      .nw-rrow .sw { width: 8px; height: 8px; border-radius: 4px; background: var(--c); }
+      .nw-rrow .sw.off { background: transparent; border: 1.5px dashed var(--secondary-text); box-sizing: border-box; }
+      .nw-rrow .nm { font-size: 17px; font-weight: 650; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .nw-rrow .nm small { display: block; font-size: 13px; font-weight: 500; color: var(--secondary-text); }
+      .nw-rrow .rv { font-size: 24px; font-weight: 300; text-align: right; white-space: nowrap; }
+      .nw-rrow .rv.off { font-size: 15px; font-weight: 700; color: #b45309; }
+      :host([dark]) .nw-rrow .rv.off { color: #fbbf24; }
+      .nw-spk { display: block; }
+      .nw-spk.none { border: 1.5px dashed var(--divider); border-radius: 6px; box-sizing: border-box; }
+      .nw-spk.hatch { border-radius: 6px; background: repeating-linear-gradient(135deg, var(--divider) 0 3px, transparent 3px 7px); }
+      .nw-empty { padding: 28px 0 20px; text-align: center; color: var(--secondary-text); font-size: 14px; font-weight: 600; }
+      .nw-addrooms { border: 0; padding: 18px; display: flex; align-items: center; gap: 12px; }
+      .nw-addrooms ha-icon { --mdc-icon-size: 22px; color: var(--gt-heat); }
+      .nw-addrooms b { font-size: 17px; font-weight: 800; }
+      .nw-addrooms span { margin-left: auto; font-size: 13px; font-weight: 600; color: var(--secondary-text); }
+      .io-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .io-keys { display: flex; gap: 18px; margin: 6px 0 10px; font-size: 13px; font-weight: 600; color: var(--secondary-text); }
+      .io-key i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+      .io-key.in i { background: var(--rm1); }
+      .io-key.out i { background: var(--gt-heat); }
+      .io-key b { margin-left: 6px; color: var(--primary-text); }
+      .io-svg { display: block; width: 100%; height: 120px; }
+      .io-a { stroke: none; }
+      .io-a.in { fill: var(--rm1); opacity: 0.14; }
+      .io-a.out { fill: var(--gt-heat); opacity: 0.12; }
+      .io-l { fill: none; stroke-width: 2.2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+      .io-l.in { stroke: var(--rm1); }
+      .io-l.out { stroke: var(--gt-heat); }
+      .io-ax { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; font-weight: 600; color: var(--secondary-text); }
+      .rm-sw { width: 10px; height: 10px; border-radius: 5px; flex: none; }
+      .rm-add { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+      .rm-add .win-input { font-size: 16px; }
+      .st-three.st-four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     `;
   }
 }

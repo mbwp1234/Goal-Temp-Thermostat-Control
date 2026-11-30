@@ -179,6 +179,10 @@ class GTTCCoordinator(DataUpdateCoordinator):
 
         # New efficiency features
         self.outdoor_temp_sensor: str = data.get(CONF_OUTDOOR_TEMP_SENSOR, "")
+        # Rooms drawn on the panel's Now page: one temperature sensor each, with
+        # optional humidity and a fallback entity read when the sensor is out.
+        # Display only; nothing in the control loop reads them.
+        self.rooms: list[dict] = [dict(r) for r in data.get("rooms", []) if isinstance(r, dict)]
         self._outdoor_temp: float | None = None
         self._outdoor_last: tuple[float, datetime] | None = None
         self._window_open_since: datetime | None = None
@@ -1918,6 +1922,8 @@ class GTTCCoordinator(DataUpdateCoordinator):
         for key in ("cool_lockout_temp", "heat_cool_settle_days", "heat_cool_min_gap"):
             if key in updates:
                 setattr(self, key, float(updates[key]))
+        if "rooms" in updates:
+            self.rooms = [dict(r) for r in updates["rooms"]]
 
         await self.async_save()
         self.async_set_updated_data(self._build_state_dict())
