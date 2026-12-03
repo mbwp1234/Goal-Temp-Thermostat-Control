@@ -820,6 +820,15 @@ class GttcPanel extends HTMLElement {
       btn.addEventListener("click", () => this._setSeason(btn.dataset.seasonSwitch));
     });
 
+    // The house dock's Home: back to Skylight, through HA's own router (what
+    // HA's navigate() does), so the panel never reloads the page.
+    root.querySelectorAll("[data-home]").forEach(btn => btn.addEventListener("click", () => {
+      history.pushState(null, "", "/skylight-phone");
+      const ev = new Event("location-changed", { bubbles: true, composed: true });
+      ev.detail = { replace: false };
+      window.dispatchEvent(ev);
+    }));
+
     // Main tab bar
     root.querySelectorAll(".main-tab").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -2773,6 +2782,7 @@ class GttcPanel extends HTMLElement {
       ["history", "history", "History"], ["settings", "cog-outline", "Settings"]];
     return `
       <nav class="main-tab-bar" aria-label="Tabs">
+        <button class="main-home" type="button" data-home><span class="orb" aria-hidden="true"></span><span>Home</span></button>
         ${tabs.map(([id, ic, l]) => `
           <button class="main-tab ${this._activeMainTab === id ? "active" : ""}" data-main-tab="${id}"
                   aria-current="${this._activeMainTab === id ? "page" : "false"}">${this._ic(ic)}<span>${l}${id === "settings" && dirty ? " •" : ""}</span></button>`).join("")}
@@ -5552,6 +5562,9 @@ class GttcPanel extends HTMLElement {
         color: var(--secondary-text); display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
       .main-tab ha-icon { --mdc-icon-size: 18px; }
       .main-tab.active { background: var(--primary-text); color: var(--card-bg); }
+      .main-home { display: none; }
+      .main-home .orb { width: 24px; height: 24px; border-radius: 8px; background: linear-gradient(160deg, #4F6FC9 0%, #8C7CD6 55%, #F2A47A 100%);
+        box-shadow: inset 0 0 0 1px rgba(255,255,255,.25); }
       @media (max-width: 760px) {
         .panel { padding-bottom: 100px; }
         .main-tab-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; margin: 0; display: grid;
@@ -5560,6 +5573,17 @@ class GttcPanel extends HTMLElement {
         .main-tab { flex-direction: column; gap: 2px; font-size: 11px; padding: 6px 0; border-radius: 0; }
         .main-tab ha-icon { --mdc-icon-size: 24px; }
         .main-tab.active { background: none; color: var(--primary-text); font-weight: 800; }
+        /* The house dock (2.11.0): the floating pill every house app shares with
+           Skylight, led by Home. The current tab is a tinted lens. */
+        .panel { padding-bottom: 110px; }
+        .main-tab-bar { left: 12px; right: 12px; bottom: calc(10px + env(safe-area-inset-bottom)); height: 64px; box-sizing: border-box; padding: 4px;
+          grid-template-columns: repeat(5, minmax(0, 1fr)); border: 1px solid var(--divider); border-radius: 32px;
+          background: color-mix(in srgb, var(--card-bg) 82%, transparent); box-shadow: 0 16px 36px -16px rgba(0,0,0,.35);
+          -webkit-backdrop-filter: blur(24px) saturate(1.7); backdrop-filter: blur(24px) saturate(1.7); }
+        .main-tab, .main-home { border-radius: 28px; padding: 0; justify-content: center; }
+        .main-tab.active { background: color-mix(in srgb, var(--primary-text) 10%, transparent); }
+        .main-home { display: flex; flex-direction: column; align-items: center; gap: 2px; border: 0; background: none; cursor: pointer;
+          color: var(--secondary-text); font: 600 11px Inter, system-ui, sans-serif; }
       }
 
       /* Now */
