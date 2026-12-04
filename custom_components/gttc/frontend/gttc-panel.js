@@ -146,9 +146,19 @@ class GttcPanel extends HTMLElement {
   }
   get narrow() { return !!this._narrow; }
 
+  /* HA's "Always hide the sidebar" (a per-browser setting) leaves `narrow`
+     false at desktop width, but the sidebar is a drawer then, and this button
+     is the only way to open it. */
+  _menuShown() { return !!this._narrow || this._hass?.dockedSidebar === "always_hidden"; }
+
   set hass(hass) {
     this._hass = hass;
     this.toggleAttribute("dark", !!hass?.themes?.darkMode);
+    const sbHidden = hass?.dockedSidebar === "always_hidden";
+    if (sbHidden !== this._sbHidden) {
+      this._sbHidden = sbHidden;
+      if (this._schedule) this._render();
+    }
     if (!this._schedule) {
       if (!this._loading) this._loadData();
       return;
@@ -320,7 +330,7 @@ class GttcPanel extends HTMLElement {
       <style>${this._styles()}</style>
       <div class="panel">
         <header class="header">
-          ${this._narrow ? `<button class="hd-menu" id="hdMenuBtn" type="button" aria-label="Menu"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>` : ""}
+          ${this._menuShown() ? `<button class="hd-menu" id="hdMenuBtn" type="button" aria-label="Menu"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>` : ""}
           <div class="header-left">
             <div class="hd-eyebrow">${this._headerEyebrow()}</div>
             <h1>Climate</h1>
