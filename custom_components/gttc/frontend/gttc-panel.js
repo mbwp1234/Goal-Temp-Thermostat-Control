@@ -2301,8 +2301,8 @@ class GttcPanel extends HTMLElement {
       seen.add(sig);
       const days = DAYS_ORDERED.filter(d => this._planSig(plan, d) === sig);
       const when = days.length === 7 ? "" : ` on ${this._groupLabel(days)}`;
-      if (!list.length) { out.push({ plan, text: `<b>${label} has nothing scheduled${when}.</b> GTTC keeps the last goal then.` }); return; }
-      this._gapsOf(list).forEach(([a, b]) => out.push({ plan,
+      if (!list.length) { out.push({ plan, gap: true, text: `<b>${label} has nothing scheduled${when}.</b> GTTC keeps the last goal then.` }); return; }
+      this._gapsOf(list).forEach(([a, b]) => out.push({ plan, gap: true,
         text: `<b>${label} has nothing scheduled ${this._clock(a)}–${this._clock(b)}${when}.</b> GTTC keeps the last goal${this._isCooling() || this._isHeatCool() ? " (or the cool default)" : ""} until the next block.` }));
       if (list.some(e => !e.zone_id)) out.push({ plan,
         text: `<b>${label} has blocks that don't say which room counts${when}.</b> They keep measuring whichever room the last block picked.` });
@@ -3482,7 +3482,9 @@ class GttcPanel extends HTMLElement {
 
     const tabs = [["all", "Same"], ["split", "Wkdy · Wknd"], ...(canEach ? [["each", "Each"]] : [])]
       .map(([k, l]) => `<button class="sx-segbtn" data-pmode="${k}" aria-pressed="${mode === k}">${l}</button>`).join("");
-    const issues = this._planIssues(plan);
+    /* A gap is drawn on the week as a hatched span; the sentence under it said
+       the same thing in red (2026-12-05). The plan's dot still counts it. */
+    const issues = this._planIssues(plan).filter(x => !x.gap);
 
     return `
       <div class="sx sx2">
@@ -5664,9 +5666,11 @@ class GttcPanel extends HTMLElement {
 
       /* Schedule */
       .sx2 { display: flex; flex-direction: column; gap: 12px; }
-      .sx2 .sx-plans { display: flex; gap: 8px; overflow-x: auto; margin: 0 -16px; padding: 2px 16px; scrollbar-width: none; grid-template-columns: none; }
+      /* Two to a row, the add button across the foot: every plan in view
+         rather than a strip whose last card is under the screen edge. */
+      .sx2 .sx-plans { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
       .sx2 .sx-plans::-webkit-scrollbar { display: none; }
-      .sx2 .sx-plan { flex: none; width: auto; min-width: 104px; max-width: 190px; border: 0; border-radius: 18px; padding: 12px 14px; background: var(--card-bg);
+      .sx2 .sx-plan { flex: none; width: auto; min-width: 0; max-width: none; border: 0; border-radius: 18px; padding: 12px 14px; background: var(--card-bg);
         display: flex; flex-direction: column; gap: 9px; align-items: stretch; text-align: left; cursor: pointer; box-shadow: none; }
       .sx2 .sx-plan-on { box-shadow: inset 0 0 0 2.5px var(--primary-text); }
       .sx2 .sx-plan-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
@@ -5675,7 +5679,7 @@ class GttcPanel extends HTMLElement {
       .sx-chkdot { width: 9px; height: 9px; border-radius: 999px; background: #ea580c; flex: none; }
       .sx2 .sx-mini { position: relative; display: block; height: 8px; border-radius: 999px; overflow: hidden; background: var(--divider); }
       .sx2 .sx-mini i { position: absolute; top: 0; bottom: 0; }
-      .sx2 .sx-plan-add { width: 52px; align-items: center; justify-content: center; }
+      .sx2 .sx-plan-add { grid-column: 1 / -1; width: auto; height: 40px; padding: 0; flex-direction: row; align-items: center; justify-content: center; }
       .sx-week { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
       .sx-bar { display: flex; align-items: center; gap: 6px; }
       .sx-grow { flex: 1; }
