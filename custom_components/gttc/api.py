@@ -14,7 +14,9 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN, PRESETS
+from .const import (
+    DOMAIN, PRESETS, SEASONAL_RECOMMEND_HOURS_MAX, SEASONAL_RECOMMEND_HOURS_MIN,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -348,23 +350,29 @@ _ENTRY_SCHEMA = vol.Schema(
 )
 
 
-def _replace_day_entries(scheduler, preset_name, days, entries):
-    """Replace the entry list of every day in `days`. Returns a bad day or None.
+def _replace_day_entries(scheduler, preset_name, groups):
+    """Replace the entry list of every day in `groups`. Returns an error or None.
 
-    Every day is resolved before anything is written, so a bad day name
-    leaves the schedule untouched rather than half-saved.
+    `groups` is a list of (days, entries). Every day is resolved before
+    anything is written, so a bad day name leaves the schedule untouched
+    rather than half-saved.
     """
     from .models import ScheduleEntry
 
-    lists = []
-    for day in days:
-        lst = _get_entries_list(scheduler, preset_name, day)
-        if lst is None:
-            return day
-        # weekday/weekend mode maps five days onto one list — write it once
-        if not any(lst is seen for seen in lists):
-            lists.append(lst)
-    for lst in lists:
+    writes = []
+    for days, entries in groups:
+        for day in days:
+            lst = _get_entries_list(scheduler, preset_name, day)
+            if lst is None:
+                return f"Cannot find schedule for day '{day}'"
+            # weekday/weekend mode maps five days onto one list: write it once,
+            # and refuse two different versions of it
+            seen = next((e for other, e in writes if other is lst), None)
+            if seen is None:
+                writes.append((lst, entries))
+            elif seen != entries:
+                return f"'{day}' shares its schedule with a day that was given different blocks"
+    for lst, entries in writes:
         lst[:] = sorted(
             (
                 ScheduleEntry(
@@ -385,8 +393,12 @@ def _replace_day_entries(scheduler, preset_name, days, entries):
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "gttc/set_day_entries",
-        vol.Required("days"): [str],
-        vol.Required("entries"): [_ENTRY_SCHEMA],
+        # Either days + entries, or several such groups saved as one step
+        vol.Optional("days"): [str],
+        vol.Optional("entries"): [_ENTRY_SCHEMA],
+        vol.Optional("groups"): [
+            {vol.Required("days"): [str], vol.Required("entries"): [_ENTRY_SCHEMA]}
+        ],
         vol.Optional("preset"): str,
         vol.Optional("entry_id"): str,
     }
@@ -399,10 +411,17 @@ async def ws_set_day_entries(
     """Replace the whole entry list of one or more days, as one undo step."""
     scheduler = coordinator.scheduler
     preset_name = msg.get("preset") or scheduler.schedule.active_preset
+    if "groups" in msg:
+        groups = [(g["days"], g["entries"]) for g in msg["groups"]]
+    elif "days" in msg and "entries" in msg:
+        groups = [(msg["days"], msg["entries"])]
+    else:
+        connection.send_error(msg["id"], "invalid_format", "Give days and entries, or groups")
+        return
     before = _snapshot(coordinator)
-    bad = _replace_day_entries(scheduler, preset_name, msg["days"], msg["entries"])
-    if bad is not None:
-        connection.send_error(msg["id"], "invalid_day", f"Cannot find schedule for day '{bad}'")
+    problem = _replace_day_entries(scheduler, preset_name, groups)
+    if problem is not None:
+        connection.send_error(msg["id"], "invalid_day", problem)
         return
 
     await _commit(coordinator, before)
@@ -824,8 +843,21 @@ async def ws_get_diagnostics(
     active_zone_temp_entity_id = None
     outdoor_temp_entity_id = None
     zone_temp_entity_ids: dict[str, str] = {}
+    # What the panel switches and watches; an entity may have been renamed
+    panel_ids = {
+        f"{DOMAIN}_{coordinator.config_entry.entry_id}_{suffix}": key
+        for key, suffix in (
+            ("schedule_switch", "schedule_active"),
+            ("windows_switch", "windows_open_override"),
+            ("season_select", "season_mode"),
+            ("windows_sensor", "windows_open"),
+        )
+    }
+    panel_entity_ids: dict[str, str] = {}
     zone_prefix = f"{DOMAIN}_{coordinator.config_entry.entry_id}_zone_"
     for reg_entry in reg_entries:
+        if reg_entry.unique_id in panel_ids:
+            panel_entity_ids[panel_ids[reg_entry.unique_id]] = reg_entry.entity_id
         if reg_entry.domain == "climate":
             climate_entity_id = reg_entry.entity_id
         if reg_entry.domain != "sensor":
@@ -935,6 +967,7 @@ async def ws_get_diagnostics(
             "override_minutes": coordinator.manual_override_minutes,
         },
         "entity_ids": {
+            **panel_entity_ids,
             "climate": climate_entity_id,
             "active_zone_temp": active_zone_temp_entity_id,
             # Long-term statistics for the History year view (v2.8.0)
@@ -1106,7 +1139,7 @@ async def ws_get_config(
         vol.Optional("cooling_comfort"): _temp,
         vol.Optional("cooling_away_temp"): _temp,
         vol.Optional("seasonal_recommend_hours"): vol.All(
-            _temp, vol.Range(min=1, max=48)
+            _temp, vol.Range(min=SEASONAL_RECOMMEND_HOURS_MIN, max=SEASONAL_RECOMMEND_HOURS_MAX)
         ),
         vol.Optional("auto_season_switch"): bool,
         vol.Optional("cool_lockout_temp"): vol.All(_temp, vol.Range(min=30, max=70)),
@@ -1135,34 +1168,12 @@ async def ws_set_config(
     skip = {"type", "id", "entry_id"}
     updates = {k: v for k, v in msg.items() if k not in skip}
 
-    # Cross-field validation
-    temp_min = float(updates.get("temp_min", coordinator.temp_min))
-    temp_max = float(updates.get("temp_max", coordinator.temp_max))
-    if temp_min >= temp_max:
-        connection.send_error(
-            msg["id"], "validation_error", "temp_min must be less than temp_max"
-        )
+    problem = coordinator.config_error(updates)
+    if problem:
+        connection.send_error(msg["id"], "validation_error", problem[1])
         return
 
-    for key in ("away_temp", "cooling_comfort", "cooling_away_temp"):
-        if key in updates and not temp_min <= updates[key] <= temp_max:
-            connection.send_error(
-                msg["id"], "validation_error",
-                f"{key} ({updates[key]}) must be within temp range ({temp_min}–{temp_max})",
-            )
-            return
-
-    await coordinator.async_update_config(updates)
-
-    # Persist applicable keys to config_entry.data
-    config_keys = {
-        "temp_min", "temp_max", "away_temp", "manual_override_minutes",
-        "outdoor_temp_sensor", "rooms", "notify_service",
-    }
-    entry_updates = {k: v for k, v in updates.items() if k in config_keys}
-    if entry_updates:
-        # Already live in the coordinator, so nothing needs rebuilding
-        coordinator.store_entry_data(entry_updates, reload=False)
+    await coordinator.async_save_config(updates)
 
     connection.send_result(msg["id"], {"success": True})
 
@@ -1243,30 +1254,16 @@ async def ws_save_zone(
     import uuid
 
     zone_id = msg.get("zone_id") or str(uuid.uuid4())[:8]
-    zone = Zone(
-        id=zone_id,
-        name=name,
-        sensor_entities=msg.get("sensor_entities", []),
-        occupancy_sensor_entities=msg.get("occupancy_sensor_entities", []),
-        area_id=msg.get("area_id"),
-        floor_id=msg.get("floor_id"),
-        away_temp=msg.get("away_temp"),
-        occupancy_override=msg.get("occupancy_override", True),
-    )
+    # A caller sends only what it lets you edit: anything it leaves out stays
+    # as it is, or renaming a zone in the panel would drop its area and floor.
     old = coordinator.zone_manager.get_zone(zone_id)
-    coordinator.zone_manager.add_zone(zone)
-    if msg.get("set_active"):
-        coordinator.zone_manager.set_active_zone(zone_id)
-
-    # Each zone has its own sensor entity, named after it: only a new or
-    # renamed zone needs the integration rebuilt.
-    rebuild = old is None or old.name != name
-    if rebuild:
-        await coordinator.async_save()
-    else:
-        await coordinator.async_apply()
-    coordinator.store_entry_data(
-        {"zones": coordinator.zone_manager.save_zones()}, reload=rebuild
+    data = {
+        "sensor_entities": [], "occupancy_sensor_entities": [], "area_id": None,
+        "floor_id": None, "away_temp": None, "occupancy_override": True,
+    }
+    data = {k: msg.get(k, getattr(old, k) if old else v) for k, v in data.items()}
+    await coordinator.async_save_zone(
+        Zone(id=zone_id, name=name, **data), set_active=bool(msg.get("set_active"))
     )
 
     connection.send_result(msg["id"], {"success": True, "zone_id": zone_id})
@@ -1285,15 +1282,9 @@ async def ws_delete_zone(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Delete a zone by ID."""
-    if not coordinator.zone_manager.remove_zone(msg["zone_id"]):
+    if not await coordinator.async_delete_zone(msg["zone_id"]):
         connection.send_error(msg["id"], "not_found", f"Zone '{msg['zone_id']}' not found")
         return
-
-    coordinator.forget_zone(msg["zone_id"])
-    await coordinator.async_save()
-    coordinator.store_entry_data(
-        {"zones": coordinator.zone_manager.save_zones()}, reload=True
-    )
 
     connection.send_result(msg["id"], {"success": True})
 

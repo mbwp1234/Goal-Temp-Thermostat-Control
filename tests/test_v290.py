@@ -163,6 +163,7 @@ def test_an_outage_does_not_count_toward_a_season_switch():
     coord = _make_coordinator()
     now = datetime.now(timezone.utc)
     saved = {
+        "season": "heat_cool",
         "cooling_conditions_since": (now - timedelta(hours=5)).isoformat(),   # 1h in, then 4h down
         "last_heat_call": (now - timedelta(hours=4, minutes=10)).isoformat(),
         "saved_at": (now - timedelta(hours=4)).isoformat(),

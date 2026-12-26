@@ -1,21 +1,15 @@
 /**
- * GTTC Schedule Panel — Custom sidebar panel for Home Assistant.
+ * GTTC Climate panel: the sidebar page for Home Assistant.
  *
- * Features:
- *   - Day tabs with 24-hour timeline
- *   - Colored temperature blocks with drag-to-resize
- *   - Click-to-edit with inline form
- *   - Preset selector with deactivate + custom preset creation
- *   - Copy entry to other days
- *   - Bulk add entry to multiple days
- *   - Copy entire day to other days
- *   - Cancel override button
- *   - Zone/room selector per entry
- *   - Schedule mode toggle (weekday/weekend vs per-day)
- *   - Time conflict detection with warnings
- *   - Import/export schedule as JSON
- *   - Undo/redo support
+ * One web component with four tabs (Now, Schedule, History, Settings). It
+ * reads and writes everything over the gttc/* websocket commands and repaints
+ * by rebuilding its shadow root, so anything half-typed must be guarded by
+ * _isBusy() or kept in state before a render.
  */
+
+// Names, ids and anything typed by a person go into the page as text.
+const esc = v => String(v ?? "").replace(/[&<>"']/g,
+  c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 const DAYS_ORDERED = [
   "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
@@ -24,11 +18,6 @@ const DAY_LABELS = {
   monday: "Mon", tuesday: "Tue", wednesday: "Wed", thursday: "Thu",
   friday: "Fri", saturday: "Sat", sunday: "Sun",
 };
-const DAY_LABELS_FULL = {
-  monday: "Monday", tuesday: "Tuesday", wednesday: "Wednesday", thursday: "Thursday",
-  friday: "Friday", saturday: "Saturday", sunday: "Sunday",
-};
-const HOURS = Array.from({ length: 25 }, (_, i) => i);
 
 // ── Temp-to-color mapping ───────────────────────────────────────────────────
 // Schedule blocks are shaded by what they ask for, on a fixed comfort scale:
@@ -65,12 +54,6 @@ function timeToMinutes(timeStr) {
   return h * 60 + m;
 }
 
-function minutesToTime(min) {
-  const h = Math.floor(min / 60) % 24;
-  const m = min % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
-}
-
 function formatTime12(timeStr) {
   const [h, m] = timeStr.split(":").map(Number);
   const ampm = h >= 12 ? "PM" : "AM";
@@ -86,17 +69,6 @@ class GttcPanel extends HTMLElement {
     this._hass = null;
     this._config = null;
     this._schedule = null;
-    this._selectedDay = null;
-    this._editingEntry = null;
-    this._activePreset = null;
-    this._viewMode = "week";
-    // Copy entry state
-    this._copyingEntry = null;
-    this._showCopyModal = false;
-    this._copyTargetDays = new Set();
-    // Copy day state
-    this._showCopyDayModal = false;
-    this._copyDayTargetDays = new Set();
     // Custom preset modal
     this._showPresetModal = false;
     this._presetModalMode = "create"; // "create" | "rename" | "delete"
@@ -105,16 +77,11 @@ class GttcPanel extends HTMLElement {
     this._showExportModal = false;
     this._exportData = "";
     this._showImportModal = false;
-    // Drag state
-    this._dragging = null;
     // Status tab
     this._activeMainTab = "now";
     this._diagData = null;
     this._historyData = null;
     this._hvacHistory = null;
-    this._statusLoading = false;
-    this._debugExpanded = false;
-    this._statusError = null;
     // Settings tab
     this._settingsData = null;
     this._settingsLoading = false;
@@ -126,7 +93,6 @@ class GttcPanel extends HTMLElement {
     this._zoneFormData = null;
     // Runtime / analytics
     this._runtimeData = null;
-    this._runtimeRange = 30; // days: 7 | 30 | 90
     this._actionLog = null;
     // Settings: one draft across every section, one save bar
     this._draft = {};
@@ -169,12 +135,22 @@ class GttcPanel extends HTMLElement {
 
   // ── Live refresh ──────────────────────────────────────────────────────────
 
+  // The server says what these are called; the names are only the defaults.
+  _entityId(key) {
+    return this._diagData?.entity_ids?.[key] || {
+      season_select: "select.gttc_season_mode",
+      schedule_switch: "switch.gttc_schedule",
+      windows_switch: "switch.gttc_windows_open",
+      windows_sensor: "binary_sensor.gttc_windows_open",
+    }[key];
+  }
+
   _liveSignature(hass) {
     const ids = [
       this._diagData?.entity_ids?.climate || "climate.gttc",
-      "select.gttc_season_mode",
-      "switch.gttc_schedule",
-      "binary_sensor.gttc_windows_open",
+      this._entityId("season_select"),
+      this._entityId("schedule_switch"),
+      this._entityId("windows_sensor"),
     ];
     return ids.map(id => hass.states[id]?.last_updated || "").join("|");
   }
@@ -205,7 +181,6 @@ class GttcPanel extends HTMLElement {
       if (seq !== this._loadSeq) return;
       this._schedule = schedule;
       this._diagData = diagData;
-      this._activePreset = schedule.active_preset;
       this._lastFetchAt = Date.now();
       this._repaint();
     } catch (err) {
@@ -216,9 +191,9 @@ class GttcPanel extends HTMLElement {
   // True while the user is in the middle of something a repaint would destroy:
   // an open modal, a drag, or focus in a form field.
   _isBusy() {
-    if (this._blk || this._editingEntry || this._showCopyModal || this._showCopyDayModal || this._showPresetModal
+    if (this._blk || this._showPresetModal
         || this._showExportModal || this._showImportModal || this._showVacationModal) return true;
-    if (this._dragActive || this._scrubbing) return true;
+    if (this._scrubbing) return true;
     if (this._activeMainTab === "settings") return true;
     const el = this.shadowRoot && this.shadowRoot.activeElement;
     return !!(el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName));
@@ -249,6 +224,12 @@ class GttcPanel extends HTMLElement {
       window.removeEventListener("resize", this._scrollH);
     }
     if (this._frameRaf) { cancelAnimationFrame(this._frameRaf); this._frameRaf = null; }
+    clearTimeout(this._armTimer);
+    clearTimeout(this._toastTimer);
+    this._toastTimer = null;
+    this._toast = null;
+    // A goal tapped just before leaving is still wanted: send it now.
+    if (this._goalTimer) { clearTimeout(this._goalTimer); this._goalTimer = null; this._sendGoal(); }
   }
 
   set panel(panel) {
@@ -269,14 +250,9 @@ class GttcPanel extends HTMLElement {
       if (seq !== this._loadSeq) return; // a newer load is on its way
       this._schedule = schedule;
       this._diagData = diagData;
-      this._activePreset = schedule.active_preset;
       this._lastFetchAt = Date.now();
       this._loadFailedAt = 0;
       this._liveSig = this._liveSignature(this._hass);
-      if (!this._selectedDay) {
-        const today = DAYS_ORDERED[new Date().getDay() === 0 ? 6 : new Date().getDay() - 1];
-        this._selectedDay = today;
-      }
       this._render();
     } catch (err) {
       if (seq !== this._loadSeq) return;
@@ -361,7 +337,7 @@ class GttcPanel extends HTMLElement {
       <div class="panel">
         <header class="header">
           <div class="header-left">
-            <div class="hd-eyebrow">${this._headerEyebrow()}</div>
+            <div class="hd-eyebrow">${esc(this._headerEyebrow())}</div>
             <h1>Climate</h1>
           </div>
           <div class="header-right">
@@ -376,9 +352,6 @@ class GttcPanel extends HTMLElement {
             : this._renderSettingsTab()}
         </div>
 
-        ${this._editingEntry ? this._renderEditModal() : ""}
-        ${this._showCopyModal ? this._renderCopyModal() : ""}
-        ${this._showCopyDayModal ? this._renderCopyDayModal() : ""}
         ${this._showPresetModal ? this._renderPresetModal() : ""}
         ${this._showExportModal ? this._renderExportModal() : ""}
         ${this._showImportModal ? this._renderImportModal() : ""}
@@ -400,10 +373,6 @@ class GttcPanel extends HTMLElement {
     return season ? `${plan} · ${season}` : plan;
   }
 
-  // ── Status bar ────────────────────────────────────────────────────────────
-
-  // ── Undo / Redo buttons ───────────────────────────────────────────────────
-
   // ── Schedule mode toggle ──────────────────────────────────────────────────
 
   _renderScheduleMode() {
@@ -417,10 +386,6 @@ class GttcPanel extends HTMLElement {
     `;
   }
 
-  // ── Preset selector ───────────────────────────────────────────────────────
-
-  // ── Toolbar (export/import) ───────────────────────────────────────────────
-
   // ── Week overview ─────────────────────────────────────────────────────────
 
   _groupLabel(days) {
@@ -432,11 +397,9 @@ class GttcPanel extends HTMLElement {
     return days.map(d => DAY_LABELS[d]).join(", ");
   }
 
-  // ── Day detail ────────────────────────────────────────────────────────────
-
   // ── Timeline blocks ───────────────────────────────────────────────────────
 
-  _renderTimelineBlocks(entries, day, compact) {
+  _renderTimelineBlocks(entries, day) {
     if (!entries || entries.length === 0) return "";
     const s = this._schedule;
     return entries.map((entry, i) => {
@@ -459,7 +422,7 @@ class GttcPanel extends HTMLElement {
         : temp != null ? tempColor(temp, s.temp_min, s.temp_max) : "var(--divider)";
       const textColor = band ? tempInk((band.low + band.high) / 2, s.temp_min, s.temp_max)
         : temp != null ? tempInk(temp, s.temp_min, s.temp_max) : "var(--primary-text)";
-      const zoneLabel = entry.zone_id ? ` [${this._getZoneName(entry.zone_id)}]` : "";
+      const zoneLabel = entry.zone_id ? ` [${esc(this._getZoneName(entry.zone_id))}]` : "";
       const extraBadges = [
         clamp ? `<span class="block-badge clamp-badge" title="${clamp.text}">⚠</span>` : "",
         other != null ? `<span class="block-badge ${cooling ? "heat-badge" : "cool-badge"}">${cooling ? "▲" : "▼"}${other}°</span>` : "",
@@ -469,27 +432,17 @@ class GttcPanel extends HTMLElement {
       const tempText = band
         ? `${this._fmtBand(band)}${this._seasonTempIsFallback(entry) ? "*" : ""}`
         : `${this._fmtTemp(temp)}${this._seasonTempIsFallback(entry) ? "*" : ""}`;
-      return (morning ? `<div class="timeline-block ${compact ? "compact" : ""}" style="left:0;width:${(morning / 1440) * 100}%;background:${color}"
+      return (morning ? `<div class="timeline-block compact" style="left:0;width:${(morning / 1440) * 100}%;background:${color}"
              data-day="${day}" data-index="${i}" title="${formatTime12(entry.time_start)} - ${formatTime12(entry.time_end)}"></div>` : "") + `
-        <div class="timeline-block ${compact ? "compact" : ""}"
+        <div class="timeline-block compact"
              style="left:${leftPct}%;width:${widthPct}%;background:${color};color:${textColor}"
              data-day="${day}" data-index="${i}"
              title="${formatTime12(entry.time_start)} - ${formatTime12(entry.time_end)}: heat ${entry.target_temp}°F / cool ${entry.cooling_temp != null ? entry.cooling_temp + "°F" : "default"}${entry.away_temp != null ? ` / away ${entry.away_temp}°F` : ""}${zoneLabel}${clamp ? ` — ${clamp.text}` : ""}">
-          ${compact
-            ? `<span class="block-temp">${tempText}${extraBadges}</span>`
-            : `<span class="block-temp">${tempText}${extraBadges}</span>
-               <span class="block-time">${formatTime12(entry.time_start)} - ${formatTime12(entry.time_end)}</span>`
-          }
-          ${!compact ? `
-            <div class="drag-handle drag-handle-left" data-edge="left" data-day="${day}" data-index="${i}"></div>
-            <div class="drag-handle drag-handle-right" data-edge="right" data-day="${day}" data-index="${i}"></div>
-          ` : ""}
+          <span class="block-temp">${tempText}${extraBadges}</span>
         </div>
       `;
     }).join("");
   }
-
-  // ── Entry cards ───────────────────────────────────────────────────────────
 
   // ── Season ────────────────────────────────────────────────────────────────
   // Every schedule entry carries two numbers: target_temp (heating) and
@@ -603,139 +556,6 @@ class GttcPanel extends HTMLElement {
     return zone ? zone.name : zoneId;
   }
 
-  // ── Edit modal ────────────────────────────────────────────────────────────
-
-  _renderEditModal() {
-    const e = this._editingEntry;
-    const entry = e.entry || {};
-    const s = this._schedule;
-    const isBulk = !!e.isBulk;
-    const title = isBulk ? "Bulk Add Entry" : (e.isNew ? "Add Schedule Entry" : "Edit Schedule Entry");
-    const zones = s.zones || [];
-    const hasZones = zones.length > 0;
-
-    return `
-      <div class="modal-overlay" id="modalOverlay">
-        <div class="modal">
-          <h3>${title}</h3>
-          <form id="entryForm">
-            ${isBulk ? this._renderDayCheckboxes("bulkDayCheckboxes", e.targetDays, null) : ""}
-            <div class="form-row">
-              <label>Start Time</label>
-              <input type="time" id="editStart" value="${entry.time_start || "08:00"}" required>
-            </div>
-            <div class="form-row">
-              <label>End Time</label>
-              <input type="time" id="editEnd" value="${entry.time_end || "17:00"}" required>
-            </div>
-            ${this._isCooling() ? this._renderCoolingField(entry, s) : ""}
-            <div class="form-row">
-              <label>Heating target (°F)${this._isCooling() ? "" : ` <span class="form-label-now">in use now</span>`}</label>
-              <div class="temp-input-row">
-                <input type="range" id="editTempRange" min="${s.temp_min}" max="${s.temp_max}" step="1"
-                       value="${entry.target_temp || 70}">
-                <input type="number" id="editTemp" min="${s.temp_min}" max="${s.temp_max}" step="0.5"
-                       value="${entry.target_temp || 70}" required>
-                <span class="temp-unit">\u00b0F</span>
-              </div>
-              <div class="temp-preview" id="tempPreview"
-                   style="background:${tempColor(entry.target_temp || 70, s.temp_min, s.temp_max)}">
-                ${entry.target_temp || 70}\u00b0F
-              </div>
-            </div>
-            ${this._isCooling() ? "" : this._renderCoolingField(entry, s)}
-            <div class="form-row">
-              <label>Away Temp (\u00b0F) <span class="form-label-hint">setback when nobody home — leave blank to use global away</span></label>
-              <div class="temp-input-row">
-                <input type="number" id="editAwayTemp" min="${s.temp_min}" max="${s.temp_max}" step="0.5"
-                       placeholder="global away"
-                       value="${entry.away_temp != null ? entry.away_temp : ""}">
-                <span class="temp-unit">\u00b0F</span>
-              </div>
-            </div>
-            ${hasZones ? `
-              <div class="form-row">
-                <label>Zone / Room (optional)</label>
-                <select id="editZone" class="zone-select">
-                  <option value="">All Zones (default)</option>
-                  ${zones.map(z => `
-                    <option value="${z.id}" ${entry.zone_id === z.id ? "selected" : ""}>${z.name}</option>
-                  `).join("")}
-                </select>
-              </div>
-            ` : ""}
-            <div id="conflictWarning" class="conflict-warning" style="display:none"></div>
-            <div class="form-actions">
-              <button type="button" class="btn btn-cancel" id="cancelEdit">Cancel</button>
-              <button type="submit" class="btn btn-save">${isBulk ? "Add to Selected Days" : "Save"}</button>
-            </div>
-          </form>
-        </div>
-      </div>
-    `;
-  }
-
-  _renderCoolingField(entry, s) {
-    const fallback = this._diagData?.cooling_comfort ?? this._settingsData?.cooling_comfort;
-    return `
-            <div class="form-row">
-              <label>Cooling target (°F)${this._isCooling() || this._isHeatCool() ? ` <span class="form-label-now">in use now</span>` : ""}
-                <span class="form-label-hint">blank = cooling comfort${fallback != null ? ` (${fallback}°)` : ""}</span></label>
-              <div class="temp-input-row">
-                <input type="range" id="editCoolingTempRange" min="${s.temp_min}" max="${s.temp_max}" step="1"
-                       value="${entry.cooling_temp != null ? entry.cooling_temp : (fallback ?? 74)}">
-                <input type="number" id="editCoolingTemp" min="${s.temp_min}" max="${s.temp_max}" step="0.5"
-                       placeholder="${fallback != null ? fallback : "default"}"
-                       value="${entry.cooling_temp != null ? entry.cooling_temp : ""}">
-                <span class="temp-unit">°F</span>
-              </div>
-            </div>`;
-  }
-
-  // ── Copy entry modal ──────────────────────────────────────────────────────
-
-  _renderCopyModal() {
-    const entry = this._copyingEntry;
-    if (!entry) return "";
-    return `
-      <div class="modal-overlay" id="copyModalOverlay">
-        <div class="modal">
-          <h3>Copy Entry to Other Days</h3>
-          <p class="copy-info">
-            ${formatTime12(entry.entry.time_start)} — ${formatTime12(entry.entry.time_end)} at ${this._fmtTemp(this._seasonTemp(entry.entry))}F
-          </p>
-          ${this._renderDayCheckboxes("copyDayCheckboxes", this._copyTargetDays, entry.sourceDay)}
-          <div class="form-actions">
-            <button type="button" class="btn btn-cancel" id="cancelCopy">Cancel</button>
-            <button type="button" class="btn btn-save" id="confirmCopy">Copy</button>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  // ── Copy day modal ────────────────────────────────────────────────────────
-
-  _renderCopyDayModal() {
-    const day = this._selectedDay;
-    const entries = this._getEntriesForDay(day);
-    return `
-      <div class="modal-overlay" id="copyDayModalOverlay">
-        <div class="modal">
-          <h3>Copy Entire Day</h3>
-          <p class="copy-info">
-            Copy all ${entries.length} entries from <strong>${DAY_LABELS_FULL[day]}</strong> to:
-          </p>
-          ${this._renderDayCheckboxes("copyDayDayCheckboxes", this._copyDayTargetDays, day)}
-          <div class="form-actions">
-            <button type="button" class="btn btn-cancel" id="cancelCopyDay">Cancel</button>
-            <button type="button" class="btn btn-save" id="confirmCopyDay">Copy Day</button>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
   // ── Preset management modal ───────────────────────────────────────────────
 
   _renderPresetModal() {
@@ -758,13 +578,13 @@ class GttcPanel extends HTMLElement {
       body = `
         <div class="form-row">
           <label>New Name</label>
-          <input type="text" id="presetNameInput" value="${currentLabel}" required maxlength="40">
+          <input type="text" id="presetNameInput" value="${esc(currentLabel)}" required maxlength="40">
         </div>
       `;
     } else {
       const label = s.presets[target] ? s.presets[target].label : target;
       title = "Delete Preset";
-      body = `<p>Are you sure you want to delete the preset <strong>"${label}"</strong>? This cannot be undone.</p>`;
+      body = `<p>Are you sure you want to delete the preset <strong>"${esc(label)}"</strong>? This cannot be undone.</p>`;
     }
 
     return `
@@ -791,7 +611,7 @@ class GttcPanel extends HTMLElement {
         <div class="modal modal-wide">
           <h3>Export Schedule</h3>
           <p class="modal-hint">Copy this JSON to save or share your schedule.</p>
-          <textarea class="export-textarea" id="exportTextarea" readonly>${this._exportData}</textarea>
+          <textarea class="export-textarea" id="exportTextarea" readonly>${esc(this._exportData)}</textarea>
           <div class="form-actions">
             <button type="button" class="btn btn-cancel" id="cancelExport">Close</button>
             <button type="button" class="btn btn-save" id="copyExport">Copy to Clipboard</button>
@@ -820,46 +640,16 @@ class GttcPanel extends HTMLElement {
     `;
   }
 
-  // ── Shared day checkboxes component ───────────────────────────────────────
-
-  _renderDayCheckboxes(containerId, selectedSet, sourceDay) {
-    return `
-      <div class="form-row">
-        <label>${sourceDay ? "Copy to:" : "Select Days"}</label>
-        <div class="day-checkboxes" id="${containerId}">
-          ${DAYS_ORDERED.map(d => `
-            <label class="day-checkbox-label">
-              <input type="checkbox" value="${d}"
-                ${d === sourceDay ? "disabled" : ""}
-                ${selectedSet && selectedSet.has(d) ? "checked" : ""}>
-              <span class="${d === sourceDay ? "source-day" : ""}">${DAY_LABELS_FULL[d]}${d === sourceDay ? " (source)" : ""}</span>
-            </label>
-          `).join("")}
-          <div class="quick-select">
-            <button type="button" class="btn btn-xs" data-qs="weekdays" data-container="${containerId}">Weekdays</button>
-            <button type="button" class="btn btn-xs" data-qs="weekend" data-container="${containerId}">Weekend</button>
-            <button type="button" class="btn btn-xs" data-qs="${sourceDay ? "all_others" : "all"}" data-container="${containerId}">${sourceDay ? "All Others" : "All"}</button>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
   // ── Event listeners ───────────────────────────────────────────────────────
 
   _attachListeners() {
     const root = this.shadowRoot;
 
-    // Season strip
-    this._addClick("seasonHeatBtn", () => this._setSeason("heating"));
-    this._addClick("seasonCoolBtn", () => this._setSeason("cooling"));
-    this._addClick("seasonBothBtn", () => this._setSeason("heat_cool"));
     root.querySelectorAll("[data-season-switch]").forEach(btn => {
       btn.addEventListener("click", () => this._setSeason(btn.dataset.seasonSwitch));
     });
 
     // Now tab
-    this._addClick("goScheduleBtn", () => { this._activeMainTab = "schedule"; this._render(); });
     root.querySelectorAll("[data-auto-toggle]").forEach(chip => {
       chip.addEventListener("click", () => {
         chip.disabled = true;
@@ -875,24 +665,12 @@ class GttcPanel extends HTMLElement {
       });
     });
 
-    // Command center refresh
-    this._addClick("statusRefreshBtn", () => {
-      this._ensureHistory(true);
-      this._loadData();
-    });
-
-
     // "Manage in Settings" link
     root.querySelectorAll(".js-window-settings").forEach(btn => btn.addEventListener("click", () => {
       this._activeMainTab = "settings";
       this._setSheet = "windows";
       this._loadSettingsData();
     }));
-
-    // Boost buttons
-    root.querySelectorAll(".boost-btn").forEach(btn => {
-      btn.addEventListener("click", () => this._activateBoost(btn.dataset.boostType));
-    });
 
     // Vacation mode
     this._addClick("setVacationBtn", () => {
@@ -909,14 +687,6 @@ class GttcPanel extends HTMLElement {
       });
     }
 
-    // Runtime range selector
-    root.querySelectorAll(".range-btn").forEach(btn => {
-      btn.addEventListener("click", () => {
-        this._runtimeRange = parseInt(btn.dataset.range);
-        this._render();
-      });
-    });
-
     this._attachSettingsListeners();
     this._attachNowListeners();
     if (this._activeMainTab === "settings") this._attachSettingsSheetListeners();
@@ -928,29 +698,9 @@ class GttcPanel extends HTMLElement {
       this._render();
     }));
 
-    // Day tabs
-    root.querySelectorAll(".day-tab").forEach(btn => {
-      btn.addEventListener("click", () => {
-        this._selectedDay = btn.dataset.day;
-        this._editingEntry = null;
-        this._render();
-      });
-    });
-
-    // Week row clicks
-    root.querySelectorAll(".week-row").forEach(row => {
-      row.addEventListener("click", () => {
-        this._selectedDay = row.dataset.day;
-        this._editingEntry = null;
-        this._render();
-      });
-    });
-
     // Timeline block clicks (edit)
     root.querySelectorAll(".timeline-block").forEach(block => {
       block.addEventListener("click", (e) => {
-        // Don't open edit if we were dragging
-        if (this._wasDragging) { this._wasDragging = false; return; }
         e.stopPropagation();
         const day = block.dataset.day;
         const idx = parseInt(block.dataset.index);
@@ -967,86 +717,6 @@ class GttcPanel extends HTMLElement {
         }
       });
     });
-
-    // Drag handles for resize
-    root.querySelectorAll(".drag-handle").forEach(handle => {
-      handle.addEventListener("mousedown", (e) => this._startDrag(e, handle));
-    });
-
-    // Entry card buttons
-    root.querySelectorAll("[data-action='edit']").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const day = btn.dataset.day;
-        const idx = parseInt(btn.dataset.index);
-        const entries = this._getEntriesForDay(day);
-        if (entries[idx]) {
-          this._editingEntry = { entry: { ...entries[idx] }, isNew: false, day, index: idx };
-          this._render();
-        }
-      });
-    });
-
-    root.querySelectorAll("[data-action='delete']").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const day = btn.dataset.day;
-        const idx = parseInt(btn.dataset.index);
-        const entries = this._getEntriesForDay(day);
-        if (entries[idx]) this._deleteEntry(day, entries[idx]);
-      });
-    });
-
-    root.querySelectorAll("[data-action='copy']").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const day = btn.dataset.day;
-        const idx = parseInt(btn.dataset.index);
-        const entries = this._getEntriesForDay(day);
-        if (entries[idx]) {
-          this._copyingEntry = { entry: { ...entries[idx] }, sourceDay: day };
-          this._copyTargetDays = new Set();
-          this._showCopyModal = true;
-          this._render();
-        }
-      });
-    });
-
-    // Add / Bulk / Copy Day buttons
-    this._addClick("addEntryBtn", () => {
-      this._editingEntry = {
-        entry: { time_start: "08:00", time_end: "17:00", target_temp: 70 },
-        isNew: true, day: this._selectedDay,
-      };
-      this._render();
-    });
-
-    this._addClick("bulkAddBtn", () => {
-      this._editingEntry = {
-        entry: { time_start: "08:00", time_end: "17:00", target_temp: 70 },
-        isNew: true, isBulk: true, targetDays: new Set([this._selectedDay]), day: this._selectedDay,
-      };
-      this._render();
-    });
-
-    this._addClick("copyDayBtn", () => {
-      this._copyDayTargetDays = new Set();
-      this._showCopyDayModal = true;
-      this._render();
-    });
-
-    // Preset selector
-    const presetSelect = root.getElementById("presetSelect");
-    if (presetSelect) {
-      presetSelect.addEventListener("change", () => {
-        const value = presetSelect.value;
-        if (!value && this._schedule.active_preset) {
-          const summary = this._baseScheduleSummary();
-          if (!confirm(`Turn off the "${this._schedule.preset_labels?.[this._schedule.active_preset] || this._schedule.active_preset}" preset?\n\nThe house will fall back to the base schedule${summary ? ` (${summary})` : ""}.`)) {
-            presetSelect.value = this._schedule.active_preset;
-            return;
-          }
-        }
-        this._setPreset(value);
-      });
-    }
 
     // Schedule mode selector
     const modeSelect = root.getElementById("modeSelect");
@@ -1091,7 +761,7 @@ class GttcPanel extends HTMLElement {
     });
 
     // Modal overlays — close on background click
-    ["modalOverlay", "copyModalOverlay", "copyDayModalOverlay", "presetModalOverlay", "exportModalOverlay", "importModalOverlay"].forEach(id => {
+    ["presetModalOverlay", "exportModalOverlay", "importModalOverlay"].forEach(id => {
       const el = root.getElementById(id);
       if (el) el.addEventListener("click", (e) => {
         if (e.target === el) this._closeAllModals();
@@ -1099,82 +769,14 @@ class GttcPanel extends HTMLElement {
     });
 
     // Cancel buttons
-    this._addClick("cancelEdit", () => { this._editingEntry = null; this._render(); });
-    this._addClick("cancelCopy", () => { this._showCopyModal = false; this._copyingEntry = null; this._render(); });
-    this._addClick("cancelCopyDay", () => { this._showCopyDayModal = false; this._render(); });
     this._addClick("cancelPresetModal", () => { this._showPresetModal = false; this._render(); });
     this._addClick("cancelExport", () => { this._showExportModal = false; this._render(); });
     this._addClick("cancelImport", () => { this._showImportModal = false; this._render(); });
 
     // Confirm buttons
-    this._addClick("confirmCopy", () => this._executeCopy());
-    this._addClick("confirmCopyDay", () => this._executeCopyDay());
     this._addClick("confirmPresetModal", () => this._executePresetAction());
     this._addClick("copyExport", () => this._copyExportToClipboard());
     this._addClick("confirmImport", () => this._executeImport());
-
-    // Quick-select buttons (generic handler)
-    root.querySelectorAll("[data-qs]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        this._quickSelectDays(btn.dataset.qs, btn.dataset.container);
-      });
-    });
-
-    // Temperature slider/input sync
-    const tempRange = root.getElementById("editTempRange");
-    const tempInput = root.getElementById("editTemp");
-    const tempPreview = root.getElementById("tempPreview");
-    if (tempRange && tempInput) {
-      const syncTemp = (val) => {
-        const s = this._schedule;
-        tempRange.value = val;
-        tempInput.value = val;
-        if (tempPreview) {
-          tempPreview.style.background = tempColor(parseFloat(val), s.temp_min, s.temp_max);
-          tempPreview.textContent = `${val}\u00b0F`;
-        }
-      };
-      tempRange.addEventListener("input", () => syncTemp(tempRange.value));
-      tempInput.addEventListener("input", () => syncTemp(tempInput.value));
-    }
-
-    // Cooling temp slider/input sync
-    const coolingRange = root.getElementById("editCoolingTempRange");
-    const coolingInput = root.getElementById("editCoolingTemp");
-    if (coolingRange && coolingInput) {
-      coolingRange.addEventListener("input", () => {
-        coolingInput.value = coolingRange.value;
-      });
-      coolingInput.addEventListener("input", () => {
-        if (coolingInput.value !== "") coolingRange.value = coolingInput.value;
-      });
-    }
-
-    // Conflict detection on time change
-    const editStart = root.getElementById("editStart");
-    const editEnd = root.getElementById("editEnd");
-    if (editStart && editEnd) {
-      const checkConflicts = () => this._checkConflicts();
-      editStart.addEventListener("change", checkConflicts);
-      editEnd.addEventListener("change", checkConflicts);
-    }
-
-    // Form submit
-    const form = root.getElementById("entryForm");
-    if (form) {
-      form.addEventListener("submit", (e) => {
-        e.preventDefault();
-        if (this._editingEntry && this._editingEntry.isBulk) {
-          this._saveBulkEntry();
-        } else {
-          this._saveEntry();
-        }
-      });
-    }
-
-    // Track checkbox changes in copy/copyDay modals
-    this._trackCheckboxes("copyDayCheckboxes", this._copyTargetDays);
-    this._trackCheckboxes("copyDayDayCheckboxes", this._copyDayTargetDays);
   }
 
   _addClick(id, handler, stopProp = false) {
@@ -1182,346 +784,15 @@ class GttcPanel extends HTMLElement {
     if (el) el.addEventListener("click", (e) => { if (stopProp) e.stopPropagation(); handler(); });
   }
 
-  _trackCheckboxes(containerId, targetSet) {
-    const container = this.shadowRoot.getElementById(containerId);
-    if (!container) return;
-    container.querySelectorAll("input[type='checkbox']").forEach(cb => {
-      cb.addEventListener("change", () => {
-        if (cb.checked) targetSet.add(cb.value);
-        else targetSet.delete(cb.value);
-      });
-    });
-  }
-
   _closeAllModals() {
     this._repaintPending = false;
-    this._editingEntry = null;
-    this._showCopyModal = false;
-    this._copyingEntry = null;
-    this._showCopyDayModal = false;
     this._showPresetModal = false;
     this._showExportModal = false;
     this._showImportModal = false;
     this._render();
   }
 
-  // ── Drag-to-resize ────────────────────────────────────────────────────────
-
-  _startDrag(e, handle) {
-    e.preventDefault();
-    e.stopPropagation();
-
-    const edge = handle.dataset.edge; // "left" or "right"
-    const day = handle.dataset.day;
-    const idx = parseInt(handle.dataset.index);
-    const entries = this._getEntriesForDay(day);
-    if (!entries[idx]) return;
-
-    const timeline = this.shadowRoot.getElementById("dayTimeline");
-    if (!timeline) return;
-    const timelineRect = timeline.getBoundingClientRect();
-
-    const entry = entries[idx];
-    const origStart = entry.time_start;
-    const origEnd = entry.time_end;
-    this._wasDragging = false;
-
-    this._dragActive = true;
-    const onMove = (me) => {
-      this._wasDragging = true;
-      const x = me.clientX - timelineRect.left;
-      const pct = Math.max(0, Math.min(1, x / timelineRect.width));
-      const minutes = Math.round(pct * 1440 / 15) * 15; // snap to 15 min
-      const newTime = minutesToTime(minutes);
-
-      const block = handle.closest(".timeline-block");
-      if (!block) return;
-
-      if (edge === "left") {
-        const endMin = timeToMinutes(origEnd);
-        if (minutes < endMin) {
-          block.style.left = `${(minutes / 1440) * 100}%`;
-          block.style.width = `${((endMin - minutes) / 1440) * 100}%`;
-          block.dataset.dragStart = newTime;
-        }
-      } else {
-        const startMin = timeToMinutes(origStart);
-        if (minutes > startMin) {
-          block.style.width = `${((minutes - startMin) / 1440) * 100}%`;
-          block.dataset.dragEnd = newTime;
-        }
-      }
-    };
-
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      this._dragActive = false;
-
-      if (!this._wasDragging) return;
-
-      const block = handle.closest(".timeline-block");
-      const newStart = block ? block.dataset.dragStart || origStart : origStart;
-      const newEnd = block ? block.dataset.dragEnd || origEnd : origEnd;
-
-      if (newStart !== origStart || newEnd !== origEnd) {
-        this._resizeEntry(day, entry, newStart, newEnd);
-      }
-    };
-
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-  }
-
-  // update_entry REPLACES the entry, so every field must be sent back —
-  // omitting cooling_temp / away_temp here used to wipe them on every drag.
-  async _resizeEntry(day, entry, newStart, newEnd) {
-    const msg = {
-      type: "gttc/update_entry",
-      day, time_start: newStart, time_end: newEnd, target_temp: entry.target_temp,
-      old_time_start: entry.time_start, old_time_end: entry.time_end,
-    };
-    if (entry.cooling_temp != null) msg.cooling_temp = entry.cooling_temp;
-    if (entry.away_temp != null) msg.away_temp = entry.away_temp;
-    if (entry.zone_id) msg.zone_id = entry.zone_id;
-    const s = this._schedule;
-    if (s.active_preset) msg.preset = s.active_preset;
-
-    try {
-      await this._hass.callWS(msg);
-      await this._loadData();
-    } catch (err) {
-      console.error("GTTC: Failed to resize entry", err);
-      this._showToast(`Resize failed: ${err.message || err}`, "error");
-      await this._loadData();
-    }
-  }
-
-  // ── Conflict detection ────────────────────────────────────────────────────
-
-  _checkConflicts() {
-    const root = this.shadowRoot;
-    const warning = root.getElementById("conflictWarning");
-    if (!warning) return;
-
-    const start = root.getElementById("editStart").value;
-    const end = root.getElementById("editEnd").value;
-    if (!start || !end) return;
-
-    const e = this._editingEntry;
-    const entries = this._getEntriesForDay(e.day);
-    const startMin = timeToMinutes(start);
-    let endMin = timeToMinutes(end);
-    if (endMin <= startMin) endMin += 1440;
-
-    const conflicts = [];
-    for (const entry of entries) {
-      // Skip the entry being edited
-      if (!e.isNew && entry.time_start === e.entry.time_start && entry.time_end === e.entry.time_end) continue;
-
-      let eStart = timeToMinutes(entry.time_start);
-      let eEnd = timeToMinutes(entry.time_end);
-      if (eEnd <= eStart) eEnd += 1440;
-
-      if (startMin < eEnd && eStart < endMin) {
-        conflicts.push(`${formatTime12(entry.time_start)} - ${formatTime12(entry.time_end)} (${entry.target_temp}\u00b0F)`);
-      }
-    }
-
-    if (conflicts.length > 0) {
-      warning.style.display = "block";
-      warning.innerHTML = `<strong>Warning:</strong> Overlaps with: ${conflicts.join(", ")}`;
-    } else {
-      warning.style.display = "none";
-    }
-  }
-
-  // ── Quick select ──────────────────────────────────────────────────────────
-
-  _quickSelectDays(mode, containerId) {
-    const container = this.shadowRoot.getElementById(containerId);
-    if (!container) return;
-    const weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday"];
-    const weekend = ["saturday", "sunday"];
-    const sourceDay = this._copyingEntry ? this._copyingEntry.sourceDay : this._selectedDay;
-
-    container.querySelectorAll("input[type='checkbox']").forEach(cb => {
-      if (cb.disabled) return;
-      const day = cb.value;
-      if (mode === "weekdays") cb.checked = weekdays.includes(day);
-      else if (mode === "weekend") cb.checked = weekend.includes(day);
-      else if (mode === "all") cb.checked = true;
-      else if (mode === "all_others") cb.checked = day !== sourceDay;
-
-      // Update tracking sets
-      const targetSet =
-        containerId === "copyDayCheckboxes" ? this._copyTargetDays :
-        containerId === "copyDayDayCheckboxes" ? this._copyDayTargetDays : null;
-      if (targetSet) {
-        if (cb.checked) targetSet.add(day);
-        else targetSet.delete(day);
-      }
-    });
-  }
-
-  // ── Save entry ────────────────────────────────────────────────────────────
-
-  async _saveEntry() {
-    const root = this.shadowRoot;
-    const start = root.getElementById("editStart").value;
-    const end = root.getElementById("editEnd").value;
-    const temp = parseFloat(root.getElementById("editTemp").value);
-    const coolingTempVal = root.getElementById("editCoolingTemp")?.value.trim();
-    const coolingTemp = coolingTempVal !== "" ? parseFloat(coolingTempVal) : undefined;
-    const zoneSelect = root.getElementById("editZone");
-    const zoneId = zoneSelect ? zoneSelect.value || undefined : undefined;
-    const e = this._editingEntry;
-
-    const awayTempVal = root.getElementById("editAwayTemp")?.value.trim();
-    const awayTemp = awayTempVal !== "" ? parseFloat(awayTempVal) : undefined;
-
-    const msg = { type: "gttc/update_entry", day: e.day, time_start: start, time_end: end, target_temp: temp };
-    if (coolingTemp !== undefined && !isNaN(coolingTemp)) msg.cooling_temp = coolingTemp;
-    if (awayTemp !== undefined && !isNaN(awayTemp)) msg.away_temp = awayTemp;
-    if (zoneId) msg.zone_id = zoneId;
-    if (!e.isNew && e.entry) {
-      msg.old_time_start = e.entry.time_start;
-      msg.old_time_end = e.entry.time_end;
-    }
-    if (this._schedule.active_preset) msg.preset = this._schedule.active_preset;
-
-    try {
-      const result = await this._hass.callWS(msg);
-      // Show conflicts as a non-blocking notification
-      if (result.conflicts && result.conflicts.length > 0) {
-        const conflictMsg = result.conflicts.map(c =>
-          `${formatTime12(c.time_start)}-${formatTime12(c.time_end)} (${c.target_temp}\u00b0F)`
-        ).join(", ");
-        console.warn("GTTC: Entry saved but overlaps with:", conflictMsg);
-      }
-      this._editingEntry = null;
-      await this._loadData();
-    } catch (err) {
-      console.error("GTTC: Failed to save entry", err);
-      alert("Failed to save: " + (err.message || err));
-    }
-  }
-
-  async _saveBulkEntry() {
-    const root = this.shadowRoot;
-    const start = root.getElementById("editStart").value;
-    const end = root.getElementById("editEnd").value;
-    const temp = parseFloat(root.getElementById("editTemp").value);
-    const coolingTempVal = root.getElementById("editCoolingTemp")?.value.trim();
-    const coolingTemp = coolingTempVal !== "" ? parseFloat(coolingTempVal) : undefined;
-    const zoneSelect = root.getElementById("editZone");
-    const zoneId = zoneSelect ? zoneSelect.value || undefined : undefined;
-
-    const container = root.getElementById("bulkDayCheckboxes");
-    const days = [];
-    if (container) {
-      container.querySelectorAll("input[type='checkbox']:checked").forEach(cb => days.push(cb.value));
-    }
-    if (days.length === 0) { alert("Please select at least one day."); return; }
-
-    const awayTempVal = root.getElementById("editAwayTemp")?.value.trim();
-    const awayTemp = awayTempVal ? parseFloat(awayTempVal) : undefined;
-    const msg = { type: "gttc/bulk_add_entry", days, time_start: start, time_end: end, target_temp: temp };
-    if (coolingTemp !== undefined && !isNaN(coolingTemp)) msg.cooling_temp = coolingTemp;
-    if (awayTemp !== undefined && !isNaN(awayTemp)) msg.away_temp = awayTemp;
-    if (zoneId) msg.zone_id = zoneId;
-    if (this._schedule.active_preset) msg.preset = this._schedule.active_preset;
-
-    try {
-      await this._hass.callWS(msg);
-      this._editingEntry = null;
-      await this._loadData();
-    } catch (err) {
-      console.error("GTTC: Failed to bulk add entry", err);
-      alert("Failed to add: " + (err.message || err));
-    }
-  }
-
-  // ── Copy entry ────────────────────────────────────────────────────────────
-
-  async _executeCopy() {
-    const entry = this._copyingEntry;
-    if (!entry) return;
-    const targetDays = Array.from(this._copyTargetDays);
-    if (targetDays.length === 0) { alert("Please select at least one target day."); return; }
-
-    const msg = {
-      type: "gttc/copy_entry_to_days",
-      source_day: entry.sourceDay, time_start: entry.entry.time_start,
-      time_end: entry.entry.time_end, target_days: targetDays,
-    };
-    if (this._schedule.active_preset) msg.preset = this._schedule.active_preset;
-
-    try {
-      await this._hass.callWS(msg);
-      this._showCopyModal = false;
-      this._copyingEntry = null;
-      this._copyTargetDays = new Set();
-      await this._loadData();
-    } catch (err) {
-      console.error("GTTC: Failed to copy entry", err);
-      alert("Failed to copy: " + (err.message || err));
-    }
-  }
-
-  // ── Copy entire day ───────────────────────────────────────────────────────
-
-  async _executeCopyDay() {
-    const targetDays = Array.from(this._copyDayTargetDays);
-    if (targetDays.length === 0) { alert("Please select at least one target day."); return; }
-
-    const msg = {
-      type: "gttc/copy_day", source_day: this._selectedDay, target_days: targetDays,
-    };
-    if (this._schedule.active_preset) msg.preset = this._schedule.active_preset;
-
-    try {
-      await this._hass.callWS(msg);
-      this._showCopyDayModal = false;
-      this._copyDayTargetDays = new Set();
-      await this._loadData();
-    } catch (err) {
-      console.error("GTTC: Failed to copy day", err);
-      alert("Failed to copy day: " + (err.message || err));
-    }
-  }
-
-  // ── Delete entry ──────────────────────────────────────────────────────────
-
-  async _deleteEntry(day, entry) {
-    if (!confirm(`Delete ${formatTime12(entry.time_start)} - ${formatTime12(entry.time_end)} (${this._fmtTemp(this._seasonTemp(entry))}F)?`)) return;
-    const msg = { type: "gttc/delete_entry", day, time_start: entry.time_start, time_end: entry.time_end };
-    if (this._schedule.active_preset) msg.preset = this._schedule.active_preset;
-
-    try {
-      await this._hass.callWS(msg);
-      await this._loadData();
-    } catch (err) {
-      console.error("GTTC: Failed to delete entry", err);
-      alert("Failed to delete: " + (err.message || err));
-    }
-  }
-
   // ── Preset / mode / override actions ──────────────────────────────────────
-
-  // One-line description of the dormant base lists, for the "no preset" warning.
-  _baseScheduleSummary() {
-    const s = this._schedule;
-    if (!s) return "";
-    const list = s.mode === "per_day" ? (s.per_day?.monday || []) : (s.weekday || []);
-    if (list.length === 0) return "empty";
-    if (list.length === 1) {
-      const e = list[0];
-      const allDay = e.time_start === "00:00" && e.time_end >= "23:59";
-      return allDay ? `${e.target_temp}\u00b0 all day` : `${e.target_temp}\u00b0 ${formatTime12(e.time_start)}\u2013${formatTime12(e.time_end)}`;
-    }
-    return `${list.length} blocks`;
-  }
 
   async _setPreset(presetName) {
     try {
@@ -1561,21 +832,6 @@ class GttcPanel extends HTMLElement {
     }
   }
 
-  // ── Boost / Timed presets ─────────────────────────────────────────────────
-
-  async _activateBoost(boostType) {
-    try {
-      const result = await this._hass.callWS({ type: "gttc/activate_timed_preset", boost_type: boostType });
-      const label = result.label || boostType;
-      const temp = result.target_temp;
-      const dur = result.duration_minutes;
-      this._showToast(`${label}: ${temp}° for ${dur} min`);
-      await this._loadData();
-    } catch (err) {
-      this._showToast("Boost failed: " + (err.message || err), "error");
-    }
-  }
-
   // ── Vacation mode actions ─────────────────────────────────────────────────
 
   async _saveVacation() {
@@ -1585,6 +841,8 @@ class GttcPanel extends HTMLElement {
     const end = root.getElementById("vacationEnd")?.value;
     const label = root.getElementById("vacationLabel")?.value.trim() || "Vacation";
     if (!start || !end || isNaN(temp)) { this._showToast("Please fill in all fields.", "error"); return; }
+    const { temp_min: min, temp_max: max } = this._schedule;
+    if (temp < min || temp > max) { this._showToast(`The setback must be between ${min}° and ${max}°.`, "error"); return; }
     if (new Date(end) <= new Date(start)) { this._showToast("Return date must be after departure.", "error"); return; }
     try {
       await this._hass.callWS({
@@ -1595,7 +853,7 @@ class GttcPanel extends HTMLElement {
         label,
       });
       this._showVacationModal = false;
-      this._showToast(`Vacation mode set — returns ${new Date(end).toLocaleDateString()}`);
+      this._showToast(`Vacation mode set — returns ${new Date(end + "T12:00:00").toLocaleDateString()}`);
       await this._loadData();
     } catch (err) {
       this._showToast("Failed to set vacation: " + (err.message || err), "error");
@@ -1619,7 +877,9 @@ class GttcPanel extends HTMLElement {
       await this._hass.callWS({ type: "gttc/undo_schedule" });
       await this._loadData();
     } catch (err) {
-      if (err.code !== "nothing_to_undo") console.error("GTTC: Undo failed", err);
+      if (err.code === "nothing_to_undo") { await this._loadData(); return; }
+      console.error("GTTC: Undo failed", err);
+      this._showToast(`Undo failed: ${err.message || err}`, "error");
     }
   }
 
@@ -1628,7 +888,9 @@ class GttcPanel extends HTMLElement {
       await this._hass.callWS({ type: "gttc/redo_schedule" });
       await this._loadData();
     } catch (err) {
-      if (err.code !== "nothing_to_redo") console.error("GTTC: Redo failed", err);
+      if (err.code === "nothing_to_redo") { await this._loadData(); return; }
+      console.error("GTTC: Redo failed", err);
+      this._showToast(`Redo failed: ${err.message || err}`, "error");
     }
   }
 
@@ -1641,26 +903,30 @@ class GttcPanel extends HTMLElement {
     if (mode === "create") {
       const input = this.shadowRoot.getElementById("presetNameInput");
       const label = input ? input.value.trim() : "";
-      if (!label) { alert("Please enter a preset name."); return; }
+      if (!label) { this._showToast("Please enter a preset name.", "error"); return; }
       try {
         const result = await this._hass.callWS({ type: "gttc/create_custom_preset", label });
         this._showPresetModal = false;
         await this._loadData();
-        // Auto-activate the new preset
-        await this._setPreset(result.preset_name);
+        // A new plan has no blocks. Running it straight away would leave the
+        // house with nothing scheduled, so open it to be filled in first.
+        this._planView = result.preset_name;
+        this._planModeSel = null; this._planPart = null; this._planDay = null;
+        this._render();
+        this._showToast(`${label} is empty. Add its blocks, then run it.`);
       } catch (err) {
-        alert("Failed to create preset: " + (err.message || err));
+        this._showToast("Failed to create preset: " + (err.message || err), "error");
       }
     } else if (mode === "rename") {
       const input = this.shadowRoot.getElementById("presetNameInput");
       const newLabel = input ? input.value.trim() : "";
-      if (!newLabel) { alert("Please enter a name."); return; }
+      if (!newLabel) { this._showToast("Please enter a name.", "error"); return; }
       try {
         await this._hass.callWS({ type: "gttc/rename_custom_preset", preset_name: target, new_label: newLabel });
         this._showPresetModal = false;
         await this._loadData();
       } catch (err) {
-        alert("Failed to rename preset: " + (err.message || err));
+        this._showToast("Failed to rename preset: " + (err.message || err), "error");
       }
     } else if (mode === "delete") {
       try {
@@ -1668,7 +934,7 @@ class GttcPanel extends HTMLElement {
         this._showPresetModal = false;
         await this._loadData();
       } catch (err) {
-        alert("Failed to delete preset: " + (err.message || err));
+        this._showToast("Failed to delete preset: " + (err.message || err), "error");
       }
     }
   }
@@ -1682,7 +948,7 @@ class GttcPanel extends HTMLElement {
       this._showExportModal = true;
       this._render();
     } catch (err) {
-      alert("Failed to export: " + (err.message || err));
+      this._showToast("Failed to export: " + (err.message || err), "error");
     }
   }
 
@@ -1729,11 +995,10 @@ class GttcPanel extends HTMLElement {
     return ((now.getHours() * 60 + now.getMinutes()) / 1440) * 100;
   }
 
-  // ── Command Center ────────────────────────────────────────────────────────
-
   _renderVacationModal() {
-    const today = new Date().toISOString().slice(0, 10);
-    const nextWeek = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+    // The day here, not in UTC, which is already tomorrow in the evening
+    const { temp_min: min, temp_max: max } = this._schedule;
+    const away = this._diagData?.config?.away_temp ?? "";
     return `
       <div class="modal-overlay" id="vacationModalOverlay">
         <div class="modal">
@@ -1741,15 +1006,15 @@ class GttcPanel extends HTMLElement {
           <p class="modal-hint">GTTC will hold a setback temperature until your return date, then resume normal scheduling.</p>
           <div class="form-row">
             <label>Setback Temperature (°F)</label>
-            <input type="number" id="vacationTemp" min="50" max="80" step="1" value="62">
+            <input type="number" id="vacationTemp" min="${min}" max="${max}" step="0.5" value="${away}">
           </div>
           <div class="form-row">
             <label>Departure Date</label>
-            <input type="date" id="vacationStart" value="${today}">
+            <input type="date" id="vacationStart" value="${this._dayKey()}">
           </div>
           <div class="form-row">
             <label>Return Date</label>
-            <input type="date" id="vacationEnd" value="${nextWeek}">
+            <input type="date" id="vacationEnd" value="${this._dayKey(7)}">
           </div>
           <div class="form-row">
             <label>Label (optional)</label>
@@ -1772,10 +1037,10 @@ class GttcPanel extends HTMLElement {
     try {
       switch (toggleId) {
         case "schedule":
-          await this._hass.callService("switch", enabled ? "turn_on" : "turn_off", { entity_id: "switch.gttc_schedule" });
+          await this._hass.callService("switch", enabled ? "turn_on" : "turn_off", { entity_id: this._entityId("schedule_switch") });
           break;
         case "windows":
-          await this._hass.callService("switch", enabled ? "turn_on" : "turn_off", { entity_id: "switch.gttc_windows_open" });
+          await this._hass.callService("switch", enabled ? "turn_on" : "turn_off", { entity_id: this._entityId("windows_switch") });
           break;
       }
       this._showToast(`${label} ${enabled ? "enabled" : "disabled"}.`);
@@ -1811,22 +1076,28 @@ class GttcPanel extends HTMLElement {
     }
   }
 
+  // Added to the page directly: a repaint here would wipe whatever is being
+  // typed in a form or a modal. _render() prints it too, so it outlives one.
   _showToast(message, type = "success") {
-    if (this._toastTimer) clearTimeout(this._toastTimer);
+    clearTimeout(this._toastTimer);
     this._toast = { message, type };
-    this._render();
+    this._dropToast();
+    this.shadowRoot.querySelector(".panel")?.insertAdjacentHTML("beforeend", this._renderToast());
     this._toastTimer = setTimeout(() => {
       this._toast = null;
       this._toastTimer = null;
-      this._render();
-    }, 3000);
+      this._dropToast();
+    }, type === "error" ? 6000 : 3000);
+  }
+
+  _dropToast() {
+    this.shadowRoot.querySelectorAll(".toast").forEach(el => el.remove());
   }
 
   _renderToast() {
     const { message, type } = this._toast;
-    return `<div class="toast toast-${type}">${message}</div>`;
+    return `<div class="toast toast-${type}" role="status">${esc(message)}</div>`;
   }
-
 
   _renderSettingsZonesCard(d) {
     const zones = d.zones || [];
@@ -1847,7 +1118,7 @@ class GttcPanel extends HTMLElement {
                     <div class="zone-info">
                       <div class="zone-name">
                         ${z.is_active ? `<ha-icon icon="mdi:star" class="zone-active-icon"></ha-icon>` : ""}
-                        ${z.name}
+                        ${esc(z.name)}
                       </div>
                       <div class="zone-meta">
                         ${z.sensor_entities.length} temp sensor${z.sensor_entities.length !== 1 ? "s" : ""}
@@ -1860,12 +1131,12 @@ class GttcPanel extends HTMLElement {
                     </div>
                     <div class="zone-actions">
                       ${!z.is_active
-                        ? `<button class="btn btn-sm" data-zone-activate="${z.id}">Set Active</button>`
+                        ? `<button class="btn btn-sm" data-zone-activate="${esc(z.id)}">Set Active</button>`
                         : ""}
-                      <button class="btn btn-sm btn-icon" data-zone-edit="${z.id}" title="Edit zone">
+                      <button class="btn btn-sm btn-icon" data-zone-edit="${esc(z.id)}" title="Edit zone">
                         <ha-icon icon="mdi:pencil"></ha-icon>
                       </button>
-                      <button class="btn btn-sm btn-icon btn-danger" data-zone-delete="${z.id}" title="Delete zone">
+                      <button class="btn btn-sm btn-icon btn-danger" data-zone-delete="${esc(z.id)}" title="Delete zone">
                         <ha-icon icon="mdi:delete"></ha-icon>
                       </button>
                     </div>
@@ -1900,12 +1171,12 @@ class GttcPanel extends HTMLElement {
       <div class="settings-card">
         <div class="settings-card-title">
           <ha-icon icon="mdi:map-marker-radius"></ha-icon>
-          ${isNew ? "Add Zone" : `Edit Zone: ${existing?.name || ""}`}
+          ${isNew ? "Add Zone" : `Edit Zone: ${esc(existing?.name)}`}
         </div>
         <div class="settings-card-body">
           <div class="settings-field">
             <label>Zone name</label>
-            <input type="text" id="zone-form-name" value="${name}" placeholder="Living Room" />
+            <input type="text" id="zone-form-name" value="${esc(name)}" placeholder="Living Room" />
           </div>
           <div class="settings-field">
             <label>Temperature sensors</label>
@@ -1915,15 +1186,15 @@ class GttcPanel extends HTMLElement {
                 : sensors.map(s => `
                     <div class="win-sensor-row">
                       <ha-icon icon="mdi:thermometer"></ha-icon>
-                      <span class="win-sensor-id">${s}</span>
-                      <button class="zone-remove-temp-sensor win-remove-btn" data-sensor="${s}" title="Remove">
+                      <span class="win-sensor-id">${esc(s)}</span>
+                      <button class="zone-remove-temp-sensor win-remove-btn" data-sensor="${esc(s)}" title="Remove">
                         <ha-icon icon="mdi:close"></ha-icon>
                       </button>
                     </div>
                   `).join("")}
             </div>
             <div class="win-add-row">
-              <input type="text" id="zone-temp-sensor-input" class="win-input" list="dl-temp-sensors"
+              <input type="text" id="zone-temp-sensor-input" class="win-input" list="dl-temp-sensors" value="${esc(fd.temp_input)}"
                 placeholder="sensor.living_room_temp" spellcheck="false" autocomplete="off" />
               <button class="btn btn-sm" id="zone-add-temp-sensor">Add</button>
             </div>
@@ -1936,22 +1207,22 @@ class GttcPanel extends HTMLElement {
                 : occSensors.map(s => `
                     <div class="win-sensor-row">
                       <ha-icon icon="mdi:motion-sensor"></ha-icon>
-                      <span class="win-sensor-id">${s}</span>
-                      <button class="zone-remove-occ-sensor win-remove-btn" data-sensor="${s}" title="Remove">
+                      <span class="win-sensor-id">${esc(s)}</span>
+                      <button class="zone-remove-occ-sensor win-remove-btn" data-sensor="${esc(s)}" title="Remove">
                         <ha-icon icon="mdi:close"></ha-icon>
                       </button>
                     </div>
                   `).join("")}
             </div>
             <div class="win-add-row">
-              <input type="text" id="zone-occ-sensor-input" class="win-input" list="dl-occ-sensors"
+              <input type="text" id="zone-occ-sensor-input" class="win-input" list="dl-occ-sensors" value="${esc(fd.occ_input)}"
                 placeholder="binary_sensor.living_room_motion" spellcheck="false" autocomplete="off" />
               <button class="btn btn-sm" id="zone-add-occ-sensor">Add</button>
             </div>
           </div>
           <div class="settings-field">
             <label>Away temperature override (°F) <span class="settings-hint-inline">(optional)</span></label>
-            <input type="number" id="zone-form-away-temp" value="${awayTemp}"
+            <input type="number" id="zone-form-away-temp" value="${esc(awayTemp)}"
               min="32" max="100" step="0.5" placeholder="Uses global away temp if blank" />
             <div class="settings-hint">Leave blank to use the global away temperature.</div>
           </div>
@@ -2012,11 +1283,14 @@ class GttcPanel extends HTMLElement {
       winChk.addEventListener("change", async () => {
         try {
           await this._hass.callService("switch", winChk.checked ? "turn_on" : "turn_off", {
-            entity_id: "switch.gttc_windows_open",
+            entity_id: this._entityId("windows_switch"),
           });
           this._settingsData = { ...this._settingsData, windows_open_override: winChk.checked };
           this._showToast(winChk.checked ? "HVAC paused." : "HVAC resumed.");
-        } catch (err) { this._showToast(err.message || "Failed.", "error"); }
+        } catch (err) {
+          winChk.checked = !winChk.checked;
+          this._showToast(err.message || "Failed.", "error");
+        }
       });
     }
 
@@ -2037,46 +1311,10 @@ class GttcPanel extends HTMLElement {
     if (nameEl) this._zoneFormData.name = nameEl.value;
     const awayEl = root.getElementById("zone-form-away-temp");
     if (awayEl) this._zoneFormData.away_temp = awayEl.value;
+    // Half-typed in the other box: adding one sensor must not clear it
+    this._zoneFormData.temp_input = root.getElementById("zone-temp-sensor-input")?.value;
+    this._zoneFormData.occ_input = root.getElementById("zone-occ-sensor-input")?.value;
   }
-
-  _fmt12(timeStr) {
-    const [h, m] = timeStr.split(":").map(Number);
-    const ampm = h >= 12 ? "PM" : "AM";
-    const h12 = h === 0 ? 12 : h > 12 ? h - 12 : h;
-    return `${h12}:${String(m).padStart(2, "0")} ${ampm}`;
-  }
-
-  // ── Styles ────────────────────────────────────────────────────────────────
-
-
-  _goalWhy(d) {
-    const e = d.current_entry;
-    switch (d.hvac_action_reason) {
-      // The lockout has its own note under the hero; the why names the block
-      case "cool_lockout":
-      case "schedule":
-        return e ? `On schedule until ${this._fmt12(e.time_end)}.` : "On schedule.";
-      case "precondition": return "Pre-conditioning for the next block";
-      case "occupancy_away": return "Nobody home — away setback";
-      case "tou_adjustment": return "Peak-rate adjustment";
-      case "heat_pump_step": return "Heat pump stepping up";
-      case "fan_precool": return "Fan pre-cooling before the AC";
-      case "overheat": return "Too warm inside — AC on despite the cold";
-      case "warm_zone": return d.warm_zone ? `Cooling ${d.warm_zone} — it ran warm` : "Cooling the warmest zone";
-      case "fallback": return "No schedule block — fallback";
-      default: return d.schedule_enabled ? "Schedule" : "Schedule off";
-    }
-  }
-
-  // The two things heat/cool does on its own, said only while it is doing them
-
-  // A season change the house is asking for is the one setting worth
-  // interrupting Now for; everything else about seasons lives in Settings.
-
-
-  // Set-and-forget switches: they used to sit on Now, above nothing you
-  // would change twice a year. They live at the top of Settings instead.
-
 
   // ── Schedule tab ──────────────────────────────────────────────────────────
   // Plans as cards; the viewed plan's day drawn from 6 AM, so a night is one
@@ -2289,15 +1527,14 @@ class GttcPanel extends HTMLElement {
       seen.add(sig);
       const days = DAYS_ORDERED.filter(d => this._planSig(plan, d) === sig);
       const when = days.length === 7 ? "" : ` on ${this._groupLabel(days)}`;
-      if (!list.length) { out.push({ plan, gap: true, text: `<b>${label} has nothing scheduled${when}.</b> GTTC keeps the last goal then.` }); return; }
+      if (!list.length) { out.push({ plan, gap: true, text: `<b>${esc(label)} has nothing scheduled${when}.</b> GTTC keeps the last goal then.` }); return; }
       this._gapsOf(list).forEach(([a, b]) => out.push({ plan, gap: true,
-        text: `<b>${label} has nothing scheduled ${this._clock(a)}–${this._clock(b)}${when}.</b> GTTC keeps the last goal${this._isCooling() || this._isHeatCool() ? " (or the cool default)" : ""} until the next block.` }));
+        text: `<b>${esc(label)} has nothing scheduled ${this._clock(a)}–${this._clock(b)}${when}.</b> GTTC keeps the last goal${this._isCooling() || this._isHeatCool() ? " (or the cool default)" : ""} until the next block.` }));
       if (list.some(e => !e.zone_id)) out.push({ plan,
-        text: `<b>${label} has blocks that don't say which room counts${when}.</b> They keep measuring whichever room the last block picked.` });
+        text: `<b>${esc(label)} has blocks that don't say which room counts${when}.</b> They keep measuring whichever room the last block picked.` });
     });
     return out;
   }
-
 
   _miniBar(blocks) {
     const s = this._schedule;
@@ -2335,7 +1572,7 @@ class GttcPanel extends HTMLElement {
       parts = b.parts;
       const split = b.e.cooling_temp != null && b.e.cooling_temp !== b.e.target_temp;
       draft = { start: this._hhmm(b.a), end: this._hhmm(b.a + b.len), temp: b.e.target_temp,
-        cool: b.e.cooling_temp ?? b.e.target_temp, split, zone: b.e.zone_id || "", away: b.e.away_temp ?? null,
+        cool: b.e.cooling_temp ?? b.e.target_temp, tempWas: b.e.target_temp, split, zone: b.e.zone_id || "", away: b.e.away_temp ?? null,
         name: b.name, coolWasDefault: b.e.cooling_temp == null };
     }
     const ob = idx == null ? null : blocks[idx];
@@ -2353,14 +1590,17 @@ class GttcPanel extends HTMLElement {
 
   _blkEntry() {
     const d = this._blk.draft;
-    return { target_temp: d.temp, cooling_temp: d.split ? d.cool : d.temp, away_temp: d.away, zone_id: d.zone || null };
+    // A block with no cool goal uses the backup one; moving its times must not
+    // quietly give it the heat number instead.
+    const cool = d.split ? d.cool : d.coolWasDefault && d.temp === d.tempWas ? null : d.temp;
+    return { target_temp: d.temp, cooling_temp: cool, away_temp: d.away, zone_id: d.zone || null };
   }
-
 
   async _saveBlock(remove) {
     const B = this._blk;
     if (!B) return;
-    if (!B.days.length) return;
+    if (!B.days.length || this._saving) return;
+    this._saving = true;
     const add = remove ? null : { ...this._blkSpan(), e: this._blkEntry() };
     // Each chosen day is painted on its OWN list: a day picked in the drawer
     // that is not in the group being edited keeps its other blocks. The block
@@ -2381,20 +1621,18 @@ class GttcPanel extends HTMLElement {
       groups.get(k).days.push(day);
     });
     try {
-      for (const g of groups.values()) {
-        const msg = { type: "gttc/set_day_entries", days: g.days, entries: g.entries };
-        if (B.plan) msg.preset = B.plan;
-        await this._hass.callWS(msg);
-      }
+      // One call however many groups: it saves whole or not at all, and is one undo
+      const gs = [...groups.values()];
+      const msg = { type: "gttc/set_day_entries", ...(gs.length === 1 ? gs[0] : { groups: gs }) };
+      if (B.plan) msg.preset = B.plan;
+      await this._hass.callWS(msg);
       this._blk = null;
       await this._loadData();
       this._showToast(remove ? "Block deleted." : `Saved to ${this._planLabel(B.plan)}.`);
     } catch (err) {
       this._showToast(`Not saved: ${err.message || err}`, "error");
-    }
+    } finally { this._saving = false; }
   }
-
-
 
   _reasonLabel(reason) {
     return ({
@@ -2405,7 +1643,6 @@ class GttcPanel extends HTMLElement {
       cool_lockout: "AC locked out", warm_zone: "Warm zone", overheat: "Overheat — AC on",
     })[reason] || reason;
   }
-
 
   _cfg(key) {
     return Object.prototype.hasOwnProperty.call(this._draft, key) ? this._draft[key] : this._settingsData?.[key];
@@ -2442,8 +1679,8 @@ class GttcPanel extends HTMLElement {
     const off = depends && !this._cfg(depends);
     return this._row(key, label, hint, `
       <input type="range" class="set-range" id="cfg-${key}" data-cfg="${key}" data-kind="num" data-suffix="${suffix}"
-             value="${v}" min="${min}" max="${max}" step="${step}" ${off ? "disabled" : ""}>
-      <output class="set-out" id="cfg-${key}-out">${v}${suffix}</output>`, { depends });
+             value="${v ?? min}" min="${min}" max="${max}" step="${step}" ${off ? "disabled" : ""}>
+      <output class="set-out" id="cfg-${key}-out">${v == null ? "not set" : `${v}${suffix}`}</output>`, { depends });
   }
 
   _boolField(key, label, hint) {
@@ -2459,7 +1696,7 @@ class GttcPanel extends HTMLElement {
     const st = this._hass?.states?.[entityId];
     if (!st) return `<span class="ent-missing">not found</span>`;
     const unit = st.attributes?.unit_of_measurement || "";
-    return `${st.attributes?.friendly_name || entityId} · ${st.state}${unit}`;
+    return esc(`${st.attributes?.friendly_name || entityId} · ${st.state}${unit}`);
   }
 
   _entityOptions(domain, deviceClasses) {
@@ -2467,7 +1704,7 @@ class GttcPanel extends HTMLElement {
     return Object.keys(states)
       .filter(id => id.startsWith(domain + ".") && (!deviceClasses || deviceClasses.includes(states[id].attributes?.device_class)))
       .sort()
-      .map(id => `<option value="${id}">${states[id].attributes?.friendly_name || ""}</option>`)
+      .map(id => `<option value="${id}">${esc(states[id].attributes?.friendly_name)}</option>`)
       .join("");
   }
 
@@ -2495,7 +1732,7 @@ class GttcPanel extends HTMLElement {
     if (cap == null) return "";
     const settles = Math.round((cap - off) * 10) / 10;
     return `<div class="set-warn">⚠ ${label} ${v}° needs ${wall.toFixed(1)}° at the wall (offset ${off > 0 ? "+" : ""}${off}°),
-      but the wall is capped at ${cap}°. ${this._diagData.active_zone_name || "The active zone"} will settle near ${settles}°.</div>`;
+      but the wall is capped at ${cap}°. ${esc(this._diagData.active_zone_name || "The active zone")} will settle near ${settles}°.</div>`;
   }
 
   _renderSettings_windows() {
@@ -2524,9 +1761,9 @@ class GttcPanel extends HTMLElement {
           ${sensors.length === 0 ? `<div class="win-empty">No sensors added yet.</div>` : sensors.map(id => `
             <div class="win-sensor-row">
               <ha-icon icon="mdi:window-closed"></ha-icon>
-              <span class="win-sensor-id">${id}</span>
+              <span class="win-sensor-id">${esc(id)}</span>
               <span class="set-reading">${this._entityReading(id)}</span>
-              <button class="win-remove-btn" data-window-sensor="${id}" title="Remove">
+              <button class="win-remove-btn" data-window-sensor="${esc(id)}" title="Remove">
                 <ha-icon icon="mdi:close"></ha-icon>
               </button>
             </div>`).join("")}
@@ -2548,7 +1785,10 @@ class GttcPanel extends HTMLElement {
     else if (kind === "num") v = el.value === "" ? NaN : parseFloat(el.value);
     else v = el.value.trim();
     const orig = this._settingsData?.[key];
-    const same = kind === "num" ? Number(orig) === v : orig === v || (orig == null && v === "");
+    // A missing number is not a zero: blank matches missing, a typed 0 does not
+    const same = kind === "num"
+      ? (orig == null ? Number.isNaN(v) : Number(orig) === v)
+      : orig === v || (orig == null && v === "");
     if (same) delete this._draft[key];
     else this._draft[key] = v;
 
@@ -2585,12 +1825,14 @@ class GttcPanel extends HTMLElement {
   }
 
   async _saveSettings() {
+    if (this._saving) return;
     const draft = { ...this._draft };
     const bad = Object.entries(draft).filter(([, v]) => typeof v === "number" && isNaN(v)).map(([k]) => k);
     if (bad.length) { this._showToast(`Fill in: ${bad.join(", ").replace(/_/g, " ")}`, "error"); return; }
     const min = this._cfg("temp_min"), max = this._cfg("temp_max"), away = this._cfg("away_temp");
     if (min >= max) { this._showToast("Minimum must be below maximum.", "error"); return; }
     if (away < min || away > max) { this._showToast(`Heating away (${away}°) must sit between ${min}° and ${max}°.`, "error"); return; }
+    this._saving = true;
     try {
       await this._hass.callWS({ type: "gttc/set_config", ...draft });
       this._settingsData = { ...this._settingsData, ...draft };
@@ -2600,7 +1842,7 @@ class GttcPanel extends HTMLElement {
       this._showToast(`Saved ${Object.keys(draft).length} setting${Object.keys(draft).length !== 1 ? "s" : ""}.`);
     } catch (err) {
       this._showToast(`Not saved: ${err.message || err}`, "error");
-    }
+    } finally { this._saving = false; }
   }
 
   _attachZoneListeners() {
@@ -2614,6 +1856,9 @@ class GttcPanel extends HTMLElement {
     });
 
     this._addClick("discoverAreasBtn", async () => {
+      if (this._discovering) return;
+      this._discovering = true;
+      let added = 0;
       try {
         const result = await this._hass.callWS({ type: "gttc/list_zones", include_areas: true });
         const areas = result.areas || [];
@@ -2622,7 +1867,6 @@ class GttcPanel extends HTMLElement {
           return;
         }
         const existingAreaIds = new Set((this._settingsData?.zones || []).map(z => z.area_id).filter(Boolean));
-        let added = 0;
         for (const area of areas) {
           if (existingAreaIds.has(area.area_id)) continue;
           await this._hass.callWS({
@@ -2641,7 +1885,10 @@ class GttcPanel extends HTMLElement {
         } else {
           this._showToast("All discovered areas are already configured as zones.");
         }
-      } catch (err) { this._showToast(err.message || "Failed to discover areas.", "error"); }
+      } catch (err) {
+        if (added) await this._loadSettingsData(); // show the ones that did save
+        this._showToast(`${added ? `Added ${added}, then stopped: ` : ""}${err.message || "Failed to discover areas."}`, "error");
+      } finally { this._discovering = false; }
     });
 
     root.querySelectorAll("[data-zone-edit]").forEach(btn => {
@@ -2693,7 +1940,9 @@ class GttcPanel extends HTMLElement {
       const input = root.getElementById("zone-temp-sensor-input");
       const val = input?.value.trim();
       if (!val) return;
+      if (!this._hass.states[val]) { this._showToast(`${val} does not exist in Home Assistant.`, "error"); return; }
       this._syncZoneFormFromDOM();
+      this._zoneFormData.temp_input = "";
       if (!this._zoneFormData.sensor_entities.includes(val)) {
         this._zoneFormData.sensor_entities = [...this._zoneFormData.sensor_entities, val];
       }
@@ -2714,7 +1963,9 @@ class GttcPanel extends HTMLElement {
       const input = root.getElementById("zone-occ-sensor-input");
       const val = input?.value.trim();
       if (!val) return;
+      if (!this._hass.states[val]) { this._showToast(`${val} does not exist in Home Assistant.`, "error"); return; }
       this._syncZoneFormFromDOM();
+      this._zoneFormData.occ_input = "";
       if (!this._zoneFormData.occupancy_sensor_entities.includes(val)) {
         this._zoneFormData.occupancy_sensor_entities = [...this._zoneFormData.occupancy_sensor_entities, val];
       }
@@ -2747,6 +1998,8 @@ class GttcPanel extends HTMLElement {
       if (this._editingZoneId !== "new") {
         payload.zone_id = this._editingZoneId;
       }
+      if (this._zoneSaving) return;
+      this._zoneSaving = true;
       try {
         await this._hass.callWS(payload);
         this._editingZoneId = null;
@@ -2754,6 +2007,7 @@ class GttcPanel extends HTMLElement {
         await this._loadSettingsData();
         this._showToast("Zone saved.");
       } catch (err) { this._showToast(err.message || "Failed to save zone.", "error"); }
+      finally { this._zoneSaving = false; }
     });
   }
 
@@ -2831,86 +2085,6 @@ class GttcPanel extends HTMLElement {
     return `${h % 12 || 12}${mm ? ":" + String(mm).padStart(2, "0") : ""}${h < 12 ? "a" : "p"}`;
   }
 
-  // ── The dial ──────────────────────────────────────────────────────────────
-  // A 270° horseshoe painted with the whole comfort scale. The stretch the
-  // system is working across (room → goal, or the Heat·Cool band) is full
-  // strength; the rest is a quiet wash. Cold and hot circles cap the ends
-  // with the range's numbers; the goal is a handle carrying its number.
-  _dialSVG(o) {
-    const { lo, hi, cur, mode, act, room } = o;
-    const MIN = o.min, MAX = o.max, SPAN = Math.max(1, MAX - MIN);
-    const dark = this.hasAttribute("dark");
-    const T = dark
-      ? { ink: "#eceef2", ink2: "#9aa1ae", track: [42, 46, 54], surf: "#1a1d23", heat: "#ff8a50", cool: "#7fb0ff" }
-      : { ink: "#15181d", ink2: "#5a6170", track: [236, 238, 241], surf: "#ffffff", heat: "#c2410c", cool: "#1d5fd1" };
-    const tca = t => tempColor(t, MIN, MAX).match(/\d+/g).map(Number);
-    const rgb = c => `rgb(${c.join(",")})`;
-    const ink = t => tempInk(t, MIN, MAX);
-    const off = mode === "off";
-    const R = 116, W = 16;
-    const clamp = t => Math.max(MIN, Math.min(MAX, t));
-    const ang = t => (135 + (clamp(t) - MIN) / SPAN * 270) * Math.PI / 180;
-    const pt = (r, t) => ({ x: +(150 + r * Math.cos(ang(t))).toFixed(2), y: +(150 + r * Math.sin(ang(t))).toFixed(2) });
-    const arc = (t1, t2) => {
-      const a = pt(R, t1), b = pt(R, t2), large = (t2 - t1) / SPAN * 270 > 180 ? 1 : 0;
-      return `M${a.x} ${a.y} A${R} ${R} 0 ${large} 1 ${b.x} ${b.y}`;
-    };
-    const handleTs = off || lo == null ? [] : mode === "band" ? [lo, hi] : [lo];
-    const live = off || lo == null ? null
-      : mode === "band" ? [clamp(lo), clamp(hi)]
-      : (act === "heating" || act === "cooling") && cur != null ? [clamp(Math.min(cur, lo)), clamp(Math.max(cur, lo))] : null;
-    const wash = off ? 0 : dark ? 0.5 : 0.38;
-    const mix = (c, k) => c.map((v, j) => Math.round(T.track[j] + (v - T.track[j]) * k));
-    // A goal parked on an end becomes that end: the scale stops at the handle
-    const nearEnd = e => handleTs.find(h => Math.abs(clamp(h) - e) < SPAN * 0.14);
-    const A = nearEnd(MIN) !== undefined ? clamp(nearEnd(MIN)) : MIN;
-    const B = nearEnd(MAX) !== undefined ? clamp(nearEnd(MAX)) : MAX;
-    const STEP = SPAN / 120;
-    let segs = "";
-    for (let t = A; t < B - 1e-6; t += STEP) {
-      const mid = t + STEP / 2, on = live && mid >= live[0] && mid <= live[1];
-      const t2 = Math.min(B, t + STEP * 1.35), edge = t === A || t2 >= B;
-      segs += `<path d="${arc(t, t2)}" style="fill:none;stroke:${rgb(on ? tca(mid) : mix(tca(mid), wash))};stroke-width:${W}px;stroke-linecap:${edge ? "round" : "butt"}"/>`;
-    }
-    const txt = (x, y, s, size, weight, col, extra = "") =>
-      `<text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central" style="font:${weight} ${size}px Inter,system-ui,sans-serif;fill:${col};${extra}">${s}</text>`;
-    let ends = "";
-    for (const e of [MIN, MAX]) {
-      if (nearEnd(e) !== undefined) continue;
-      const c = pt(R, e);
-      ends += `<circle cx="${c.x}" cy="${c.y}" r="15" style="fill:${off ? rgb(T.track) : rgb(tca(e))};stroke:${T.surf};stroke-width:3px"/>`
-        + txt(c.x, c.y, Math.round(e), 11, 800, off ? T.ink2 : ink(e));
-    }
-    const curDot = !off && cur != null && !handleTs.some(h => Math.abs(h - cur) < 0.9)
-      ? (() => { const c = pt(R, cur); return `<circle cx="${c.x}" cy="${c.y}" r="6.5" style="fill:${T.ink};stroke:${T.surf};stroke-width:3px"/>`; })() : "";
-    const handles = handleTs.map((t, i) => {
-      const which = i ? "hi" : "lo", c = pt(R, t), selected = mode === "band" && (o.sel || "lo") === which;
-      return `<g class="dial-h" ${mode === "band" ? `data-dial-sel="${which}" role="button" aria-label="${which === "lo" ? "Heat end" : "Cool end"} ${t}°"` : ""}>
-        <circle cx="${c.x}" cy="${c.y}" r="27" style="fill:transparent;stroke:${selected ? T.ink : "transparent"};stroke-width:2.5px"/>
-        <circle cx="${c.x}" cy="${c.y}" r="21" style="fill:${rgb(tca(t))};stroke:${T.surf};stroke-width:4px"/>
-        ${txt(c.x, c.y, Math.round(t * 2) / 2, 16, 800, ink(t))}</g>`;
-    }).join("");
-    const goalCol = off ? T.ink2 : act === "heating" ? T.heat : act === "cooling" ? T.cool : T.ink2;
-    const goalText = off ? "Off" : lo == null ? "—" : mode === "band" ? `${Math.round(lo)}–${Math.round(hi)}°` : `${Math.round(lo * 2) / 2}°`;
-    const ICON = {
-      heating: "M12 3c1 3 4.5 4.6 4.5 9a4.5 4.5 0 0 1-9 0c0-1.7.7-2.9 1.7-3.9.3 1.7 1.3 2.6 2.2 2.7-.6-2.7-.5-5 .6-7.8z",
-      cooling: "M12 2v20M3.3 7l17.4 10M20.7 7L3.3 17M9 4l3 2 3-2M9 20l3-2 3 2",
-      fan: "M12 12c0-3 1-6 4-6s3 3 0 5zM12 12c3 0 6 1 6 4s-3 3-5 0zM12 12c0 3-1 6-4 6s-3-3 0-5zM12 12c-3 0-6-1-6-4s3-3 5 0z",
-    };
-    const showAct = !off && ICON[act];
-    const gw = String(goalText).length * 12.5, rowW = showAct ? 28 + gw : gw;
-    const goalX = showAct ? 150 - rowW / 2 + 28 + gw / 2 : 150;
-    const label = `${room || "Room"} ${cur != null ? cur.toFixed(1) : "unknown"} degrees, ${act || "idle"}, goal ${goalText}`;
-    return `
-      <svg class="dial" viewBox="0 0 300 300" role="img" aria-label="${label}">
-        ${segs}${ends}${curDot}${handles}
-        ${txt(150, 113, room || "", 14, 600, T.ink2)}
-        ${txt(150, 156, cur != null ? cur.toFixed(1) + "°" : "—", 60, 800, T.ink, "letter-spacing:-2.5px")}
-        ${showAct ? `<g transform="translate(${(150 - rowW / 2).toFixed(1)} 197) scale(0.92)"><path d="${ICON[act]}" style="fill:none;stroke:${goalCol};stroke-width:2.4px;stroke-linecap:round;stroke-linejoin:round"/></g>` : ""}
-        ${txt(goalX, 208, goalText, 21, 800, goalCol)}
-      </svg>`;
-  }
-
   // ── Now ───────────────────────────────────────────────────────────────────
 
   _nowGoal(d) {
@@ -2943,7 +2117,7 @@ class GttcPanel extends HTMLElement {
     this._goalPending = { lo, hi: g.band ? hi : null, at: Date.now() };
     this._render();
     clearTimeout(this._goalTimer);
-    this._goalTimer = setTimeout(() => this._sendGoal(), 700);
+    this._goalTimer = setTimeout(() => { this._goalTimer = null; this._sendGoal(); }, 700);
   }
 
   async _sendGoal() {
@@ -2957,6 +2131,7 @@ class GttcPanel extends HTMLElement {
       await this._refreshLive();
       if (this._goalPending === p) { this._goalPending = null; this._repaint(); }
     } catch (err) {
+      if (this._goalPending !== p) return; // a newer tap is on its way
       this._goalPending = null;
       this._showToast(`Not changed: ${err.message || err}`, "error");
       this._render();
@@ -3100,7 +2275,7 @@ class GttcPanel extends HTMLElement {
           <div class="nw-left">
             <section class="card nw-dialcard">
               <div class="nw-dial">${gauge}
-                <div class="nw-dialc"><b>${cur != null ? cur.toFixed(1) : "—"}<sup>°</sup></b><span>${d.active_zone_name || ""}</span></div>
+                <div class="nw-dialc"><b>${cur != null ? cur.toFixed(1) : "—"}<sup>°</sup></b><span>${esc(d.active_zone_name)}</span></div>
               </div>
               <div class="nw-goalrow">
                 <button class="nw-step" data-goal-step="-1" aria-label="Cooler" ${g.off ? "disabled" : ""}>${this._ic("minus")}</button>
@@ -3112,14 +2287,14 @@ class GttcPanel extends HTMLElement {
                 ${M.map(([k, l]) => `<button class="nw-sb nw-sb-${k} ${k === mode ? "on" : ""}" data-hvac-mode="${k}" aria-pressed="${k === mode}">${l}</button>`).join("")}
               </div>
               ${plans.length > 1 ? `<div class="nw-seg n${plans.length}" role="group" aria-label="Plan">
-                ${plans.map(m => `<button class="nw-sb plan ${m === plan ? "on" : ""}" data-plan="${m}" aria-pressed="${m === plan}">${short(m)}</button>`).join("")}
+                ${plans.map(m => `<button class="nw-sb plan ${m === plan ? "on" : ""}" data-plan="${esc(m)}" aria-pressed="${m === plan}">${esc(short(m))}</button>`).join("")}
               </div>` : ""}
             </section>
             <div class="nw-rooms">
               ${zones.map(z => `
-                <button class="card nw-room ${z.is_active ? "on" : ""}" data-now-zone="${z.id}" ${z.is_active ? "disabled" : ""}
+                <button class="card nw-room ${z.is_active ? "on" : ""}" data-now-zone="${esc(z.id)}" ${z.is_active ? "disabled" : ""}
                         title="${z.is_active ? "The plan follows this floor" : "Follow this floor"}">
-                  <span>${z.name}</span><b>${dot(z.current_temp)}${t1(z.current_temp)}</b></button>`).join("")}
+                  <span>${esc(z.name)}</span><b>${dot(z.current_temp)}${t1(z.current_temp)}</b></button>`).join("")}
               <div class="card nw-room nw-out"><span>Outside</span><b>${dot(outdoor)}${t1(outdoor)}</b></div>
             </div>
             ${this._renderTodayStrip()}
@@ -3135,7 +2310,7 @@ class GttcPanel extends HTMLElement {
     return `
       <section class="card now-today" aria-label="Today" data-goto="schedule" role="button">
         <div class="week-row-timeline today-timeline">
-          ${this._renderTimelineBlocks(entries, today, true)}
+          ${this._renderTimelineBlocks(entries, today)}
           <div class="now-line" style="left:${this._nowPercent()}%"></div>
         </div>
         <div class="today-axis">
@@ -3232,9 +2407,9 @@ class GttcPanel extends HTMLElement {
           ${this._roomChart(rooms, goal)}
         </section>
         <div class="nw-roomlist">${rooms.map(x => `
-          <button class="nw-rrow" data-room="${x.i}" data-info="${x.r.temp}" style="--c:${x.col}">
+          <button class="nw-rrow" data-room="${x.i}" data-info="${esc(x.r.temp)}" style="--c:${x.col}">
             <span class="sw${x.t == null ? " off" : ""}"></span>
-            <span class="nm">${x.r.name}<small>${x.via ? `via ${x.via}` : x.hu != null ? `${Math.round(x.hu)}% humidity` : x.t == null ? "not reporting" : "&nbsp;"}</small></span>
+            <span class="nm">${esc(x.r.name)}<small>${x.via ? `via ${esc(x.via)}` : x.hu != null ? `${Math.round(x.hu)}% humidity` : x.t == null ? "not reporting" : "&nbsp;"}</small></span>
             ${this._roomSpark(x, 64, 26)}
             ${x.t == null ? `<span class="rv off">${x.off ? "offline" : "—"}</span>` : `<span class="rv">${x.t.toFixed(1)}°</span>`}
           </button>`).join("")}</div>
@@ -3384,7 +2559,7 @@ class GttcPanel extends HTMLElement {
         ${rooms.length === 0 ? `<div class="win-empty">No rooms yet.</div>` : rooms.map((r, i) => `
           <div class="win-sensor-row">
             <i class="rm-sw" style="background:var(--rm${i % 6})"></i>
-            <span class="win-sensor-id"><b>${r.name}</b><br>${r.temp}${r.humidity ? ` · ${r.humidity}` : ""}</span>
+            <span class="win-sensor-id"><b>${esc(r.name)}</b><br>${esc(r.temp)}${r.humidity ? ` · ${esc(r.humidity)}` : ""}</span>
             <span class="set-reading">${this._entityReading(r.temp)}</span>
             <button class="win-remove-btn" data-room-up="${i}" title="Move up" ${i === 0 ? "disabled" : ""}><ha-icon icon="mdi:arrow-up"></ha-icon></button>
             <button class="win-remove-btn" data-room-del="${i}" title="Remove"><ha-icon icon="mdi:close"></ha-icon></button>
@@ -3399,6 +2574,8 @@ class GttcPanel extends HTMLElement {
   }
 
   async _saveRooms(rooms) {
+    if (this._saving) return;
+    this._saving = true;
     try {
       await this._hass.callWS({ type: "gttc/set_config", rooms });
       this._settingsData = { ...this._settingsData, rooms };
@@ -3406,8 +2583,7 @@ class GttcPanel extends HTMLElement {
       await this._loadData();
     } catch (err) {
       this._showToast(`Rooms not saved: ${err.message || err}`, "error");
-      this._render();
-    }
+    } finally { this._saving = false; }
   }
 
   _attachRoomSettingsListeners() {
@@ -3426,6 +2602,8 @@ class GttcPanel extends HTMLElement {
       const hum = root.getElementById("rmHum").value.trim();
       if (!name || !/^sensor\.[a-z0-9_]+$/.test(temp)) { this._showToast("A room needs a name and a sensor.", "error"); return; }
       if (hum && !/^sensor\.[a-z0-9_]+$/.test(hum)) { this._showToast("That humidity sensor is not a sensor id.", "error"); return; }
+      const gone = [temp, hum].find(id => id && !this._hass.states[id]);
+      if (gone) { this._showToast(`${gone} does not exist in Home Assistant.`, "error"); return; }
       this._saveRooms([...rooms(), hum ? { name, temp, humidity: hum } : { name, temp }]);
     });
   }
@@ -3462,8 +2640,8 @@ class GttcPanel extends HTMLElement {
       const kb = this._blocksOf(this._planDayList(k, today));
       const n = this._planIssues(k).length;
       return `
-        <button class="sx-plan ${k === plan ? "sx-plan-on" : ""}" data-plan="${k}" aria-pressed="${k === plan}">
-          <span class="sx-plan-top"><b>${this._planLabel(k)}</b>${k === running ? `<i class="sx-rundot" title="Running"></i>`
+        <button class="sx-plan ${k === plan ? "sx-plan-on" : ""}" data-plan="${esc(k)}" aria-pressed="${k === plan}">
+          <span class="sx-plan-top"><b>${esc(this._planLabel(k))}</b>${k === running ? `<i class="sx-rundot" title="Running"></i>`
             : n ? `<i class="sx-chkdot" title="${n} to check"></i>` : ""}</span>
           <span class="sx-mini">${this._miniBar(kb)}</span>
         </button>`;
@@ -3484,7 +2662,7 @@ class GttcPanel extends HTMLElement {
         return pieces.map(([pl, pw], i) => `
           <button class="sx-seg ${isLive ? "sx-seg-live" : ""}" data-day="${day}" data-block="${bi}"
                   style="left:${pl}%;width:${pw}%;background:${bg};color:${fg}"
-                  aria-label="${DAY_LABELS[day]} ${b.name} ${this._blockRange(b)} ${t != null ? t + "°" : ""}">
+                  aria-label="${DAY_LABELS[day]} ${esc(b.name)} ${this._blockRange(b)} ${t != null ? t + "°" : ""}">
             ${i === 0 && pw > 9 ? `<b>${t != null ? t + "°" : "—"}</b>${pw > 22 ? `<span>${this._short12(b.a)}</span>` : ""}` : ""}
           </button>`).join("");
       }).join("");
@@ -3530,7 +2708,7 @@ class GttcPanel extends HTMLElement {
           ${issues.length ? `<div class="sx-issues">${issues.map(x => `<div class="sx-issue">${this._ic("alert-outline")}<span>${x.text}</span></div>`).join("")}</div>` : ""}
         </section>
         <div class="sx-tools">
-          ${isRunning ? "" : `<button class="sx-pill sx-pill-ink" data-run-plan="${plan}">${this._ic("play")}Run ${this._planLabel(plan)}</button>`}
+          ${isRunning ? "" : `<button class="sx-pill sx-pill-ink" data-run-plan="${esc(plan)}">${this._ic("play")}Run ${esc(this._planLabel(plan))}</button>`}
           ${custom ? `<button class="sx-pill" id="renamePresetBtn">${this._ic("pencil-outline")}Rename</button>
             <button class="sx-pill" id="deletePresetBtn">${this._ic("delete-outline")}Delete</button>` : ""}
           <button class="sx-pill" id="redoBtn" ${s.can_redo ? "" : "disabled"}>${this._ic("redo")}Redo</button>
@@ -3547,7 +2725,6 @@ class GttcPanel extends HTMLElement {
   _openDayBlock(day, bi) {
     const plan = this._viewPlan();
     const mode = this._planMode(plan);
-    const tgt = this._planTarget(plan);
     const canEach = !!plan || this._schedule.mode === "per_day";
     if (mode === "split") this._planPart = ["saturday", "sunday"].includes(day) ? "weekend" : "weekdays";
     else if (mode === "each") this._planDay = day;
@@ -3556,7 +2733,6 @@ class GttcPanel extends HTMLElement {
       if (canEach) { this._planModeSel = "each"; this._planDay = day; }
       else this._planPart = ["saturday", "sunday"].includes(day) ? "weekend" : "weekdays";
     }
-    void tgt;
     const rep = this._planTarget(plan).rep;
     const want = this._blocksOf(this._planDayList(plan, day))[bi];
     const blocks = this._blocksOf(this._planDayList(plan, rep));
@@ -3591,10 +2767,10 @@ class GttcPanel extends HTMLElement {
     const hrs = len / 60;
     return `
       <div class="sx-scrim" id="sxScrim"></div>
-      <aside class="sx-drawer" role="dialog" aria-label="${B.isNew ? "Add a block" : "Edit " + d.name}">
+      <aside class="sx-drawer" role="dialog" aria-label="${B.isNew ? "Add a block" : "Edit " + esc(d.name)}">
         <i class="sx-grab"></i>
         <div class="sx-drh">
-          <b class="sx-title">${B.isNew ? "New block" : d.name}</b>
+          <b class="sx-title">${B.isNew ? "New block" : esc(d.name)}</b>
           ${B.isNew ? "" : `<button class="sx-round" id="sxDelete" aria-label="Delete block">${B.armDelete ? `<span class="sx-arm">Tap again to delete</span>` : this._ic("delete-outline")}</button>`}
           <button class="sx-round" id="sxClose" aria-label="Close">${this._ic("close")}</button>
         </div>
@@ -3605,13 +2781,13 @@ class GttcPanel extends HTMLElement {
             <label class="sx-time"><input type="time" id="sxEnd" value="${d.end}" aria-label="Ends"></label>
             <span class="sx-dur">${len >= 1440 ? "24h" : `${Number.isInteger(hrs) ? hrs : hrs.toFixed(1)}h`}</span>
           </div>
-          ${trimmed.length ? `<div class="sx-note">${this._ic("content-cut")}Trims ${trimmed.map(b => b.name).join(" · ")} to make room</div>` : ""}
+          ${trimmed.length ? `<div class="sx-note">${this._ic("content-cut")}Trims ${trimmed.map(b => esc(b.name)).join(" · ")} to make room</div>` : ""}
           ${newGaps.length ? `<div class="sx-note sx-note-warn">${this._ic("alert-outline")}Gap ${newGaps.map(([x, y]) => `${this._short12(x)}–${this._short12(y)}`).join(", ")}</div>` : ""}
           ${d.split ? stepper("temp", "fire", "sx-stp-heat", "Heat") + stepper("cool", "snowflake", "sx-stp-cool", "Cool")
             : stepper("temp", "thermometer", "", "Goal")}
           <label class="sx-split"><input type="checkbox" id="sxSplit" ${d.split ? "checked" : ""}>${this._ic("fire")}${this._ic("snowflake")}<span>Separate heat and cool</span></label>
           <div class="sx-zones" role="group" aria-label="Room">
-            ${zones.map(z => `<button class="sx-zone" data-szone="${z.id}" aria-pressed="${d.zone === z.id}">${z.name}</button>`).join("")}
+            ${zones.map(z => `<button class="sx-zone" data-szone="${esc(z.id)}" aria-pressed="${d.zone === z.id}">${esc(z.name)}</button>`).join("")}
           </div>
           <div class="sx-dchips" aria-label="Days this saves to">${dayChips}</div>
         </div>
@@ -3672,14 +2848,19 @@ class GttcPanel extends HTMLElement {
     const split = root.getElementById("sxSplit");
     if (split) split.addEventListener("change", () => {
       d.split = split.checked;
-      if (d.split && d.cool <= d.temp) d.cool = d.temp + this._minGap();
+      if (d.split && d.cool <= d.temp) {
+        d.cool = Math.min(this._schedule.temp_max, d.temp + this._minGap());
+        d.temp = Math.min(d.temp, d.cool - this._minGap());
+      }
       rerender();
     });
     const s = this._schedule;
     root.querySelectorAll("[data-sstep]").forEach(b => b.addEventListener("click", () => {
       const [k, n] = b.dataset.sstep.split(":");
       d[k] = Math.max(s.temp_min, Math.min(s.temp_max, d[k] + Number(n)));
+      // Heat never passes cool: the other one is pushed along
       if (!d.split) d.cool = d.temp;
+      else if (d.cool < d.temp) { if (k === "temp") d.cool = d.temp; else d.temp = d.cool; }
       rerender();
     }));
   }
@@ -3815,6 +2996,13 @@ class GttcPanel extends HTMLElement {
     return out;
   }
 
+  // YYYY-MM-DD here, n days from today
+  _dayKey(n = 0) {
+    const d = new Date();
+    d.setDate(d.getDate() + n);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
   _renderHistoryTab() {
     this._ensureHistory();
     const v = this._histView || "week";
@@ -3833,9 +3021,10 @@ class GttcPanel extends HTMLElement {
     const rd = this._runtimeData;
     const days = this._runtimeDays();
     const keys = Object.keys(days).sort();
-    const last7 = keys.slice(-7);
+    const from = this._dayKey(-6), last7 = keys.filter(k => k >= from);
     const cool = this._isCooling();
-    const todayM = rd?.today ? (cool ? rd.today.cooling_min : rd.today.heating_min + (this._isHeatCool() ? rd.today.cooling_min : 0)) : null;
+    const td = rd?.today;
+    const todayM = (cool ? td?.cooling_min : this._isHeatCool() && td?.heating_min != null ? td.heating_min + (td.cooling_min || 0) : td?.heating_min) ?? null;
     const weekM = last7.length ? last7.reduce((a, k) => a + days[k].h + days[k].c, 0) : null;
     const outdoor = d.features?.outdoor_temp;
     return `
@@ -3845,7 +3034,7 @@ class GttcPanel extends HTMLElement {
         ${this._histTile("thermometer", outdoor != null ? `${Math.round(outdoor)}°` : "—", "Outside")}
       </div>
       <section class="card hs-card"><b class="hs-h">24h</b>${this._hist24()}</section>
-      <section class="card hs-card"><b class="hs-h">7 days</b>${this._hist7(days, keys)}</section>
+      <section class="card hs-card"><b class="hs-h">7 days</b>${this._hist7(days, last7)}</section>
       ${this._histInOut()}`;
   }
 
@@ -3928,7 +3117,7 @@ class GttcPanel extends HTMLElement {
       const lx = hx(e.t);
       let x = lx; if (x - lastX < 28 && lastX + 28 <= X1 - 6) x = +(lastX + 28).toFixed(1); lastX = x;
       const path = ICON[e.reason] || ICON.schedule;
-      return `<g><title>${this._reasonLabel(e.reason)} · ${new Date(e.t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</title>
+      return `<g><title>${esc(this._reasonLabel(e.reason))} · ${new Date(e.t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</title>
         <line x1="${lx}" y1="30" x2="${lx}" y2="${Y0}" class="hs-evline"/>
         <circle cx="${x}" cy="15" r="13" class="${warm(e.reason) ? "hs-ev-warm" : "hs-ev"}"/>
         <g transform="translate(${(x - 8).toFixed(1)} 7) scale(0.67)"><path d="${path}" class="${warm(e.reason) ? "hs-evi-warm" : "hs-evi"}"/></g></g>`;
@@ -3957,13 +3146,12 @@ class GttcPanel extends HTMLElement {
         x: hx(t), y: p ? ty(p.v) : undefined,
         t: [this._tipTime(t), p ? `Room ${f(p.v)}` : null, goalTxt,
           run ? (run.a === "cooling" ? "Cooling" : "Heating") : "Idle",
-          ev ? this._reasonLabel(ev.reason) : (g && !g.derived && g.reason ? this._reasonLabel(g.reason) : null)],
+          ev ? esc(this._reasonLabel(ev.reason)) : (g && !g.derived && g.reason ? esc(this._reasonLabel(g.reason)) : null)],
       };
     });
   }
 
-  _hist7(days, keys) {
-    const ks = keys.slice(-8);
+  _hist7(days, ks) {
     if (!ks.length) return this._histEmpty("chart-bar", "No days recorded yet");
     const s = this._schedule;
     const W = this._chartW(), H = 244, BY = 198, BH = 104, step = W / ks.length, bw = Math.min(56, step * 0.62);
@@ -3973,7 +3161,7 @@ class GttcPanel extends HTMLElement {
     const oy = o => +(44 - (o - oMin) / Math.max(1, oMax - oMin) * 28).toFixed(1);
     let out = "", line = "";
     ks.forEach((k, i) => {
-      const r = days[k], cx = +(step * i + step / 2).toFixed(1), isToday = i === ks.length - 1;
+      const r = days[k], cx = +(step * i + step / 2).toFixed(1), isToday = k === this._dayKey();
       const hh = r.h / maxM * BH, ch = r.c / maxM * BH;
       if (r.c > 0) out += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${(BY - ch).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(3, ch).toFixed(1)}" rx="8" class="f-cool" style="opacity:${isToday ? .5 : .9}"/>`;
       if (r.h > 0) out += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${(BY - ch - hh).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(3, hh).toFixed(1)}" rx="8" class="f-heat" style="opacity:${isToday ? .5 : .9}"/>`;
@@ -4099,10 +3287,14 @@ class GttcPanel extends HTMLElement {
       msvg += this._svgT(x, 168 - ch - hh - 11, Math.round(h + c), 12, 800, "var(--primary-text)");
     });
     // Outside vs running: one dot per day
-    const sx = o => +(36 + (o - 30) / 65 * (W - 46)).toFixed(1), sy = m => +(186 - Math.min(m, 900) / 900 * 170).toFixed(1);
+    // 40-90° and 15 h normally, wider when a day went past that
+    const od = keys.map(k => days[k].o).filter(o => o != null);
+    const oLo = Math.min(40, Math.floor((Math.min(...od, 40) + 5) / 10) * 10), oHi = Math.max(90, Math.ceil((Math.max(...od, 90) - 5) / 10) * 10);
+    const mTop = Math.max(900, ...keys.map(k => Math.ceil(Math.max(days[k].h, days[k].c) / 180) * 180));
+    const sx = o => +(36 + (o - oLo + 10) / (oHi - oLo + 15) * (W - 46)).toFixed(1), sy = m => +(186 - m / mTop * 170).toFixed(1);
     let ssvg = "";
-    for (const m of [0, 450, 900]) ssvg += `<line x1="36" y1="${sy(m)}" x2="${W}" y2="${sy(m)}" class="hs-grid"/>${this._svgT(28, sy(m), m / 60 + "h", 11, 600, "var(--secondary-text)", "end")}`;
-    for (let o = 40; o <= 90; o += 10) ssvg += this._svgT(sx(o), 206, o + "°", 11, 600, "var(--secondary-text)");
+    for (const m of [0, mTop / 2, mTop]) ssvg += `<line x1="36" y1="${sy(m)}" x2="${W}" y2="${sy(m)}" class="hs-grid"/>${this._svgT(28, sy(m), m / 60 + "h", 11, 600, "var(--secondary-text)", "end")}`;
+    for (let o = oLo; o <= oHi; o += 10) ssvg += this._svgT(sx(o), 206, o + "°", 11, 600, "var(--secondary-text)");
     for (const k of keys) {
       const r = days[k];
       if (r.o == null) continue;
@@ -4196,7 +3388,7 @@ class GttcPanel extends HTMLElement {
       return `
         <div class="status-error-box">
           <div class="status-error-msg">${this._ic("alert-circle-outline")}
-            ${this._settingsError ? `Failed to load: <code>${this._settingsError}</code>` : "No config data available."}</div>
+            ${this._settingsError ? `Failed to load: <code>${esc(this._settingsError)}</code>` : "No config data available."}</div>
           <button class="btn btn-outline" id="settingsRetryBtn">Retry</button>
         </div>`;
     }
@@ -4342,7 +3534,7 @@ class GttcPanel extends HTMLElement {
       case "season":
         icon = "swap-horizontal";
         body = this._boolField("auto_season_switch", "Switch by itself", "")
-          + this._rangeField("seasonal_recommend_hours", "Wait before switching", "", { min: 1, max: 48, step: 1, suffix: "h" })
+          + this._rangeField("seasonal_recommend_hours", "Wait before switching", "", { min: 1, max: 72, step: 1, suffix: "h" })
           + this._numField("cool_lockout_temp", "Both · AC off below", "Outside", { min: 30, max: 70, step: 1 })
           + this._numField("heat_cool_min_gap", "Both · keep apart", "", { min: 0, max: 10, step: 0.5 })
           + this._rangeField("heat_cool_settle_days", "Both · then one mode after", "", { min: 1, max: 30, step: 1, suffix: " d" });
@@ -4352,7 +3544,7 @@ class GttcPanel extends HTMLElement {
         const sensor = this._cfg("outdoor_temp_sensor") || "";
         body = this._row("outdoor_temp_sensor", "Sensor", "", `
           <input type="text" class="set-entity" id="cfg-outdoor_temp_sensor" data-cfg="outdoor_temp_sensor" data-kind="entity"
-                 list="dl-temp-sensors" value="${sensor}" placeholder="sensor.outside_temperature" spellcheck="false" autocomplete="off">
+                 list="dl-temp-sensors" value="${esc(sensor)}" placeholder="sensor.outside_temperature" spellcheck="false" autocomplete="off">
           <span class="set-reading" id="cfg-outdoor_temp_sensor-state">${this._entityReading(sensor)}</span>`);
         break;
       }
@@ -4403,7 +3595,6 @@ class GttcPanel extends HTMLElement {
     this._addClick("stScrim", close);
   }
 
-
   _styles() {
     return `
       :host {
@@ -4437,60 +3628,23 @@ class GttcPanel extends HTMLElement {
         border-bottom: 1px solid var(--divider); margin-bottom: 16px;
       }
       .header-left { display: flex; align-items: center; gap: 8px; }
-      .header-icon { --mdc-icon-size: 28px; color: var(--primary); }
       .header h1 { margin: 0; font-size: 22px; font-weight: 500; }
       .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
       /* Status */
-      .status-bar { display: flex; gap: 8px; align-items: center; }
-      .status-item {
-        font-size: 13px; background: var(--card-bg); padding: 4px 10px;
-        border-radius: 12px; border: 1px solid var(--divider);
-        display: flex; align-items: center; gap: 6px;
-      }
-      .status-item.override { background: #fff3e0; border-color: #ff9800; color: #e65100; }
-      .btn-cancel-override {
-        background: none; border: 1px solid #e65100; color: #e65100;
-        border-radius: 50%; width: 20px; height: 20px; font-size: 12px;
-        cursor: pointer; display: inline-flex; align-items: center;
-        justify-content: center; padding: 0; line-height: 1;
-      }
-      .btn-cancel-override:hover { background: #e65100; color: #fff; }
 
       /* Undo/redo */
-      .undo-redo { display: flex; gap: 4px; }
 
       /* Selects */
-      .preset-select, .mode-select {
+      .mode-select {
         padding: 6px 12px; border-radius: 8px; border: 1px solid var(--divider);
         background: var(--card-bg); color: var(--primary-text); font-size: 14px; cursor: pointer;
       }
-      .preset-group, .toolbar-group { display: flex; align-items: center; gap: 4px; }
 
       /* Day tabs */
-      .day-tabs { display: flex; gap: 4px; margin-bottom: 16px; }
-      .day-tab {
-        flex: 1; padding: 8px 4px; border: 1px solid var(--divider); border-radius: 8px;
-        background: var(--card-bg); color: var(--primary-text); cursor: pointer;
-        text-align: center; font-size: 14px; font-weight: 500; transition: all 0.15s;
-      }
-      .day-tab:hover, .day-tab.active { background: var(--primary); color: #fff; border-color: var(--primary); }
 
       /* Week overview */
-      .week-overview {
-        background: var(--card-bg); border-radius: 12px; padding: 16px;
-        margin-bottom: 20px; border: 1px solid var(--divider);
-      }
-      .time-axis { position: relative; height: 20px; margin-left: 72px; margin-bottom: 4px; font-size: 11px; color: var(--secondary-text); }
-      .time-mark { position: absolute; transform: translateX(-50%); }
-      .week-row {
-        display: flex; align-items: center; height: 40px; margin-bottom: 2px;
-        cursor: pointer; border-radius: 6px; transition: background 0.1s;
-      }
-      .week-row:hover { background: rgba(0,0,0,0.04); }
-      .week-row.selected { background: rgba(3,169,244,0.08); }
-      .week-row-label { width: 72px; font-size: 12px; font-weight: 600; color: var(--secondary-text); flex-shrink: 0; text-align: right; padding-right: 10px; white-space: nowrap; }
-      .week-row.selected .week-row-label { color: var(--primary); }
+
       .week-row-timeline { flex: 1; position: relative; height: 32px; background: var(--bg); border-radius: 4px; overflow: hidden; }
 
       /* Timeline blocks */
@@ -4504,7 +3658,6 @@ class GttcPanel extends HTMLElement {
       .timeline-block.compact .block-temp { font-size: 11px; }
       .block-temp { font-size: 13px; font-weight: 600; text-shadow: 0 1px 2px rgba(0,0,0,0.3); }
       .block-time { font-size: 10px; opacity: 0.85; text-shadow: 0 1px 2px rgba(0,0,0,0.3); }
-      .block-cool { color: rgba(100,220,255,0.95); font-weight: 600; }
 
       /* Drag handles */
       .drag-handle {
@@ -4520,37 +3673,8 @@ class GttcPanel extends HTMLElement {
       .now-line { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--error); z-index: 3; opacity: 0.7; }
 
       /* Day detail */
-      .day-detail { background: var(--card-bg); border-radius: 12px; padding: 16px; border: 1px solid var(--divider); }
-      .day-detail-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; gap: 12px; }
-      .day-detail-title { display: flex; flex-direction: column; gap: 3px; }
-      .day-detail h2 { margin: 0; font-size: 18px; font-weight: 500; }
-      .day-group-subtitle { font-size: 12px; color: var(--secondary-text); letter-spacing: 0.2px; }
-      .day-actions { display: flex; gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
-      .day-timeline-container { position: relative; margin-bottom: 20px; }
-      .day-timeline-hours { position: relative; height: 20px; font-size: 11px; color: var(--secondary-text); }
-      .hour-mark { position: absolute; transform: translateX(-50%); }
-      .hour-label { white-space: nowrap; }
-      .day-timeline { position: relative; height: 56px; background: var(--bg); border-radius: 8px; overflow: hidden; margin-top: 4px; }
-      .day-timeline .timeline-block { top: 5px; bottom: 5px; }
-      .day-timeline .block-temp { font-size: 14px; }
-      .day-timeline .block-time { font-size: 11px; }
-      .day-timeline .block-cool { font-size: 12px; }
 
       /* Entry cards */
-      .entries-list { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
-      .no-entries { color: var(--secondary-text); font-style: italic; text-align: center; padding: 20px; }
-      .entry-card {
-        display: flex; align-items: center; gap: 12px; padding: 10px 12px;
-        border-radius: 8px; border: 1px solid var(--divider); background: var(--card-bg);
-        transition: box-shadow 0.15s;
-      }
-      .entry-card:hover { box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
-      .entry-color { width: 5px; align-self: stretch; border-radius: 3px; flex-shrink: 0; min-height: 32px; }
-      .entry-info { flex: 1; display: flex; gap: 16px; align-items: center; min-width: 0; }
-      .entry-time { font-size: 13px; font-weight: 500; white-space: nowrap; }
-      .entry-temp { font-size: 16px; font-weight: 700; }
-      .entry-zone { font-size: 12px; color: var(--secondary-text); background: var(--bg); padding: 2px 8px; border-radius: 10px; border: 1px solid var(--divider); }
-      .entry-actions { display: flex; gap: 6px; flex-shrink: 0; }
 
       /* Buttons */
       .btn {
@@ -4569,18 +3693,7 @@ class GttcPanel extends HTMLElement {
       }
       .btn-icon:hover:not(:disabled) { background: var(--primary); color: #fff; border-color: var(--primary); }
       .btn-icon ha-icon { --mdc-icon-size: 18px; }
-      .btn-small { padding: 4px 8px; font-size: 14px; }
       .btn-sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
-      .btn-xs {
-        padding: 3px 8px; font-size: 11px; border-radius: 4px;
-        background: var(--bg); color: var(--primary-text); border: 1px solid var(--divider); cursor: pointer;
-      }
-      .btn-xs:hover { background: var(--primary); color: #fff; border-color: var(--primary); }
-      .btn-edit { background: var(--primary); color: #fff; }
-      .btn-copy { background: transparent; color: var(--primary); border: 1px solid var(--primary); }
-      .btn-copy:hover { background: var(--primary); color: #fff; }
-      .btn-delete { background: transparent; color: var(--error); border: 1px solid var(--error); }
-      .btn-delete:hover { background: var(--error); color: #fff; }
       .btn-cancel { background: transparent; color: var(--primary-text); border: 1px solid var(--divider); }
       .btn-save { background: var(--primary); color: #fff; }
       .btn-danger { color: var(--error); border-color: var(--error); }
@@ -4602,25 +3715,11 @@ class GttcPanel extends HTMLElement {
       .modal-wide { max-width: 600px; min-width: 400px; }
       .modal h3 { margin: 0 0 16px; font-size: 18px; font-weight: 500; }
       .modal-hint { font-size: 13px; color: var(--secondary-text); margin: 0 0 12px; }
-      .copy-info {
-        font-size: 14px; color: var(--secondary-text); margin: 0 0 12px;
-        padding: 8px 12px; background: var(--bg); border-radius: 8px; border: 1px solid var(--divider);
-      }
       .form-row { margin-bottom: 14px; }
       .form-row label { display: block; font-size: 13px; font-weight: 500; color: var(--secondary-text); margin-bottom: 4px; }
       .form-row input[type="time"], .form-row input[type="number"], .form-row input[type="text"], .form-row select {
         width: 100%; padding: 8px 12px; border: 1px solid var(--divider); border-radius: 8px;
         font-size: 16px; background: var(--bg); color: var(--primary-text); box-sizing: border-box;
-      }
-      .zone-select { font-size: 14px; cursor: pointer; }
-      .temp-input-row { display: flex; align-items: center; gap: 8px; }
-      .temp-input-row input[type="range"] { flex: 1; }
-      .temp-input-row input[type="number"] { width: 72px; flex: none; }
-      .temp-unit { font-weight: 500; color: var(--secondary-text); }
-      .temp-preview {
-        margin-top: 8px; padding: 6px 12px; border-radius: 8px; text-align: center;
-        font-weight: 600; font-size: 16px; color: rgba(255,255,255,0.95);
-        text-shadow: 0 1px 2px rgba(0,0,0,0.3);
       }
       .form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 
@@ -4631,15 +3730,6 @@ class GttcPanel extends HTMLElement {
       }
 
       /* Day checkboxes */
-      .day-checkboxes { display: flex; flex-direction: column; gap: 6px; padding: 8px 0; }
-      .day-checkbox-label {
-        display: flex; align-items: center; gap: 8px; font-size: 14px;
-        cursor: pointer; padding: 4px 8px; border-radius: 6px; transition: background 0.1s;
-      }
-      .day-checkbox-label:hover { background: var(--bg); }
-      .day-checkbox-label input[type="checkbox"] { width: 18px; height: 18px; cursor: pointer; }
-      .source-day { color: var(--secondary-text); font-style: italic; }
-      .quick-select { display: flex; gap: 6px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--divider); }
 
       /* Export/import textarea */
       .export-textarea {
@@ -4651,7 +3741,7 @@ class GttcPanel extends HTMLElement {
       /* Main tab bar */
 
       /* Status tab */
-      .status-tab { display: flex; flex-direction: column; gap: 16px; }
+
       .status-loading { padding: 40px; text-align: center; color: var(--secondary-text); font-size: 15px; }
       .status-error-box { padding: 24px; background: var(--card-bg); border-radius: 12px; border: 1px solid var(--error-color,#db4437); display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
       .status-error-msg { color: var(--error-color,#db4437); font-size: 14px; line-height: 1.6; }
@@ -4659,65 +3749,12 @@ class GttcPanel extends HTMLElement {
       .status-error-msg small { color: var(--secondary-text); display: block; margin-top: 4px; }
 
       /* Stat cards */
-      .stat-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-      @media (max-width: 700px) { .stat-cards { grid-template-columns: repeat(2, 1fr); } }
-      .stat-card {
-        background: var(--card-bg); border-radius: 12px; border: 1px solid var(--divider);
-        padding: 14px 16px; display: flex; align-items: center; gap: 12px;
-      }
-      .stat-icon { color: var(--primary); flex-shrink: 0; }
-      .stat-icon ha-icon { --mdc-icon-size: 28px; }
-      .stat-icon.heating { color: #f57c00; }
-      .stat-icon.cooling { color: #0288d1; }
-      .stat-body { min-width: 0; }
-      .stat-label { font-size: 11px; color: var(--secondary-text); font-weight: 500; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 2px; }
-      .stat-value { font-size: 22px; font-weight: 600; line-height: 1.1; }
-      .stat-value.heating { color: #f57c00; }
-      .stat-value.cooling { color: #0288d1; }
-      .stat-value-md { font-size: 18px; }
-      .stat-value-sm { font-size: 13px; font-weight: 500; }
-      .stat-sub { font-size: 11px; color: var(--secondary-text); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
       /* Chart */
-      .chart-card {
-        background: var(--card-bg); border-radius: 12px; border: 1px solid var(--divider);
-        padding: 16px;
-      }
-      .chart-title {
-        font-size: 14px; font-weight: 500; margin-bottom: 12px;
-        display: flex; align-items: center; gap: 12px; color: var(--primary-text);
-      }
-      .chart-legend { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--secondary-text); font-weight: 400; }
-      .legend-dot { width: 12px; height: 2px; display: inline-block; border-radius: 1px; }
-      .legend-dot.actual { background: #9e9e9e; }
-      .legend-dot.goal { background: var(--success-color, #43a047); }
-      .legend-dot.on-peak { background: rgba(219,68,55,0.55); width: 10px; height: 10px; border-radius: 2px; }
-      .legend-dot.hvac-heat { background: rgba(245,124,0,0.7); width: 10px; height: 10px; border-radius: 2px; }
-      .legend-dot.hvac-cool { background: rgba(2,136,209,0.7); width: 10px; height: 10px; border-radius: 2px; }
-      .chart-legend-zone {
-        display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--secondary-text); font-weight: 400;
-      }
-      .chart-legend-zone::before {
-        content: ""; display: inline-block; width: 10px; height: 10px;
-        border-radius: 2px; background: var(--zone-color, #888); opacity: 0.5; flex-shrink: 0;
-      }
-      .chart-empty { padding: 40px 0; text-align: center; color: var(--secondary-text); font-size: 13px; }
-      .temp-chart { width: 100%; height: auto; display: block; overflow: visible; }
 
       /* Status row 2 (zones + system side by side) */
-      .status-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-      @media (max-width: 700px) { .status-row-2 { grid-template-columns: 1fr; } }
 
       /* Status cards (zones / system) */
-      .status-card {
-        background: var(--card-bg); border-radius: 12px; border: 1px solid var(--divider);
-        padding: 14px 16px;
-      }
-      .status-card-title {
-        font-size: 13px; font-weight: 600; color: var(--secondary-text); text-transform: uppercase;
-        letter-spacing: 0.5px; margin-bottom: 10px; display: flex; align-items: center; gap: 6px;
-      }
-      .status-card-title ha-icon { --mdc-icon-size: 16px; }
 
       /* Zone rows */
       .zone-row {
@@ -4726,66 +3763,18 @@ class GttcPanel extends HTMLElement {
       }
       .zone-row:last-child { border-bottom: none; }
       .zone-row.zone-active .zone-name { font-weight: 600; }
-      .zone-indicator { font-size: 12px; color: var(--secondary-text); flex-shrink: 0; }
-      .zone-row.zone-active .zone-indicator { color: var(--primary); }
       .zone-name { flex: 1; }
-      .zone-temp { font-weight: 600; font-size: 15px; }
-      .zone-occ { font-size: 11px; color: var(--secondary-text); background: var(--bg); padding: 1px 6px; border-radius: 8px; border: 1px solid var(--divider); }
 
       /* System table */
-      .sys-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-      .sys-table tr { border-bottom: 1px solid var(--divider); }
-      .sys-table tr:last-child { border-bottom: none; }
-      .sys-label { padding: 5px 0; color: var(--secondary-text); width: 45%; }
-      .sys-val { padding: 5px 0; font-weight: 500; text-align: right; }
 
       /* Debug card */
-      .debug-card {
-        background: var(--card-bg); border-radius: 12px; border: 1px solid var(--divider);
-        overflow: hidden;
-      }
-      .debug-toggle {
-        box-sizing: border-box; width: 100%; padding: 12px 16px; background: none; border: none; cursor: pointer;
-        color: var(--secondary-text); font-size: 13px; font-weight: 500; text-align: left;
-        display: flex; align-items: center; gap: 8px;
-      }
-      .debug-toggle:hover { background: var(--bg); color: var(--primary-text); }
-      .debug-toggle ha-icon { --mdc-icon-size: 18px; }
-      .debug-body { padding: 0 16px 16px; }
-      .debug-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; margin-bottom: 12px; }
-      @media (max-width: 700px) { .debug-grid { grid-template-columns: 1fr; } }
-      .debug-section { }
-      .debug-section-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--secondary-text); margin-bottom: 6px; padding-bottom: 4px; border-bottom: 1px solid var(--divider); }
-      .debug-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; padding: 3px 0; gap: 8px; }
-      .debug-row span:first-child { color: var(--secondary-text); flex-shrink: 0; }
-      .debug-val { font-weight: 500; text-align: right; word-break: break-all; }
-      .debug-entities { border-top: 1px solid var(--divider); padding-top: 12px; }
-      .mono { font-family: monospace; font-size: 11px; }
 
       /* Status footer */
-      .status-footer { display: flex; align-items: center; gap: 12px; padding-top: 4px; }
-      .status-updated { font-size: 12px; color: var(--secondary-text); }
 
       /* Windows open badge in header */
-      .status-item.windows-open {
-        background: #e3f2fd; border-color: #1976d2; color: #0d47a1;
-      }
-      .status-item.windows-open ha-icon { --mdc-icon-size: 16px; }
 
       /* Window card */
-      .win-card { display: flex; flex-direction: column; gap: 12px; }
-      .win-status {
-        display: flex; align-items: center; gap: 8px; padding: 10px 12px;
-        border-radius: 8px; font-size: 14px; font-weight: 500;
-      }
-      .win-status ha-icon { --mdc-icon-size: 20px; }
-      .win-status.win-open { background: #fff8e1; color: #e65100; }
-      .win-status.win-closed { background: #e8f5e9; color: #2e7d32; }
-      .win-badge {
-        margin-left: auto; font-size: 11px; font-weight: 600; letter-spacing: 0.5px;
-        background: #ff6f00; color: #fff; padding: 2px 8px; border-radius: 10px;
-        text-transform: uppercase;
-      }
+
       .win-sensor-list { display: flex; flex-direction: column; gap: 4px; }
       .win-empty { font-size: 13px; color: var(--secondary-text); padding: 4px 0; }
       .win-sensor-row {
@@ -4793,13 +3782,7 @@ class GttcPanel extends HTMLElement {
         padding: 6px 8px; border-radius: 6px; background: var(--bg);
       }
       .win-sensor-row ha-icon { --mdc-icon-size: 16px; color: var(--secondary-text); flex-shrink: 0; }
-      .win-sensor-row.win-sensor-open ha-icon { color: #e65100; }
       .win-sensor-id { flex: 1; font-family: monospace; font-size: 12px; word-break: break-all; }
-      .win-sensor-state {
-        font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 8px;
-        background: var(--divider); color: var(--secondary-text); flex-shrink: 0;
-      }
-      .win-sensor-row.win-sensor-open .win-sensor-state { background: #ffe0b2; color: #bf360c; }
       .win-remove-btn {
         background: none; border: none; cursor: pointer; padding: 2px;
         color: var(--secondary-text); border-radius: 4px; display: flex; align-items: center;
@@ -4814,16 +3797,9 @@ class GttcPanel extends HTMLElement {
         color: var(--primary-text); min-width: 0;
       }
       .win-input:focus { outline: none; border-color: var(--primary); }
-      .win-manual-row { padding-top: 4px; }
-      .win-manual-label {
-        display: flex; align-items: center; gap: 8px; font-size: 13px;
-        color: var(--secondary-text); cursor: pointer;
-      }
-      .win-manual-label input[type=checkbox] { width: 16px; height: 16px; cursor: pointer; }
 
       /* Settings tab */
-      .settings-tab { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; }
-      .settings-sections { display: flex; flex-direction: column; gap: 16px; }
+
       .settings-card {
         background: var(--card-bg); border-radius: 12px; border: 1px solid var(--divider); overflow: hidden;
       }
@@ -4838,23 +3814,10 @@ class GttcPanel extends HTMLElement {
         padding: 12px 16px; border-top: 1px solid var(--divider);
         display: flex; justify-content: flex-end; background: var(--bg);
       }
-      .settings-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
-      @media (max-width: 700px) { .settings-row { grid-template-columns: 1fr; } }
 
       .settings-field { display: flex; flex-direction: column; gap: 6px; }
       .settings-field label { font-size: 13px; font-weight: 500; color: var(--primary-text); }
       .settings-hint { font-size: 12px; color: var(--secondary-text); }
-      .settings-hint-warn { color: var(--warning-color, #f59e0b); font-weight: 500; }
-      .season-toggle-row { display: flex; gap: 8px; flex-wrap: wrap; }
-      .season-mode-btn { display: flex; align-items: center; gap: 6px; padding: 8px 16px; border-radius: 20px; font-size: 14px; }
-      .season-mode-btn-active { background: var(--primary); color: var(--text-primary-color, #fff); border-color: var(--primary); }
-      .form-label-hint { font-size: 11px; color: var(--secondary-text); font-weight: 400; }
-      .settings-field-toggle {
-        flex-direction: row; align-items: flex-start; justify-content: space-between; gap: 16px;
-      }
-      .settings-field-toggle > div { flex: 1; }
-      .settings-field-toggle label:not(.toggle-switch) { font-size: 14px; }
-      .settings-field-disabled { opacity: 0.45; pointer-events: none; }
 
       .settings-field input[type="number"],
       .settings-field input[type="text"],
@@ -4893,12 +3856,6 @@ class GttcPanel extends HTMLElement {
 
       /* Schedule tab (v2.6) */
       .sx { display: flex; flex-direction: column; gap: 16px; font-variant-numeric: tabular-nums; }
-      .sx-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-      .sx-head h2 { margin: 0; font-size: 18px; font-weight: 700; }
-      .sx-dim { font-size: 13px; color: var(--secondary-text); line-height: 1.45; }
-      .sx-ok-t { font-size: 13px; color: var(--success); font-weight: 600; }
-      .sx-warn-t { font-size: 13px; color: var(--warning-color, #c26a00); font-weight: 600; line-height: 1.45; }
-      .sx-lbl { font-size: 12px; font-weight: 700; color: var(--secondary-text); text-transform: uppercase; letter-spacing: .06em; }
       .sx-grow { flex: 1; }
       .sx-plans { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
       .sx-plan {
@@ -4907,69 +3864,22 @@ class GttcPanel extends HTMLElement {
       }
       .sx-plan-on { border: 2px solid var(--primary-text); padding: 12px 14px; }
       .sx-plan-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 15px; }
-      .sx-run { font-size: 11px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; background: var(--success); color: #fff; padding: 3px 8px; border-radius: 99px; }
-      .sx-check { font-size: 12px; font-weight: 700; color: var(--warning-color, #c26a00); }
       .sx-mini { position: relative; display: block; height: 10px; border-radius: 5px; overflow: hidden; background: var(--bg); }
       .sx-mini i { position: absolute; top: 0; bottom: 0; }
-      .sx-plan-sum { font-size: 13px; color: var(--secondary-text); }
       .sx-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-      .sx-main { display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-start; }
-      .sx-card { background: var(--card-bg); border: 1px solid var(--divider); border-radius: 16px; padding: 18px; display: flex; flex-direction: column; gap: 12px; box-sizing: border-box; }
-      .sx-detail { flex: 999 1 600px; min-width: 0; gap: 16px; }
-      .sx-side { flex: 1 1 340px; min-width: 0; display: flex; flex-direction: column; gap: 18px; }
-      .sx-dhead { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
       .sx-title { font-size: 21px; font-weight: 800; letter-spacing: -0.01em; }
-      .sx-ctitle { font-size: 16px; font-weight: 800; }
-      .sx-held { font-size: 15px; margin-top: 6px; }
-      .sx-dbtns { display: flex; gap: 8px; flex-wrap: wrap; }
-      .sx-dbtns .btn { min-height: 40px; }
       .sx-days { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
       .sx-segs { display: flex; flex-wrap: wrap; background: var(--bg); border: 1px solid var(--divider); border-radius: 10px; padding: 3px; gap: 2px; }
       .sx-segbtn { min-height: 34px; padding: 0 13px; border-radius: 8px; border: 0; background: transparent; color: var(--secondary-text); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
       .sx-segbtn[aria-pressed="true"] { background: var(--card-bg); color: var(--primary-text); font-weight: 700; box-shadow: 0 1px 2px rgba(0,0,0,.15); }
-      .sx-modenote { margin-top: -8px; }
-      .sx-shape { position: relative; height: 84px; border-radius: 12px; overflow: hidden; background: var(--bg); }
       .sx-seg {
         position: absolute; top: 0; bottom: 0; border: 0; border-right: 2px solid var(--card-bg); box-sizing: border-box;
         display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 2px; padding: 0 14px;
         color: #fff; font: inherit; cursor: pointer; overflow: hidden; text-shadow: 0 1px 2px rgba(0,0,0,.35);
       }
       .sx-seg-live { box-shadow: inset 0 -4px 0 rgba(255,255,255,.85); }
-      .sx-seg-n { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; white-space: nowrap; }
-      .sx-seg-t { font-size: 26px; font-weight: 800; white-space: nowrap; }
       .sx-nowline { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--primary-text); pointer-events: none; }
       .sx-nowline b { position: absolute; bottom: 5px; left: 6px; font-size: 10px; font-weight: 800; letter-spacing: .06em; color: var(--primary-text); background: var(--card-bg); padding: 1px 4px; border-radius: 4px; }
-      .sx-axis { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)) 0; font-size: 12px; color: var(--secondary-text); font-weight: 600; margin-top: -8px; }
-      .sx-axis span:last-child { display: none; }
-      .sx-gap, .sx-chk { display: flex; gap: 10px; align-items: flex-start; font-size: 14px; line-height: 1.45; }
-      .sx-gap { background: rgba(255,152,0,.10); border-radius: 10px; padding: 10px 12px; }
-      .sx-chk { padding: 10px 0; border-top: 1px solid var(--divider); }
-      .sx-ico { flex: none; width: 18px; height: 18px; margin-top: 1px; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-      .sx-warn-c { stroke: var(--warning-color, #c26a00); }
-      .sx-ok-c { stroke: var(--success); }
-      .sx-link { background: none; border: 0; padding: 0; font: inherit; color: var(--primary); cursor: pointer; text-decoration: underline; }
-      .sx-rows { display: flex; flex-direction: column; gap: 8px; }
-      .sx-row { display: grid; grid-template-columns: 150px minmax(0, 1fr) 140px 80px; gap: 14px; align-items: center; padding: 13px 14px; border: 1px solid var(--divider); border-radius: 12px; }
-      .sx-row-h { border: 0; padding: 0 14px; font-size: 12px; font-weight: 700; color: var(--secondary-text); text-transform: uppercase; letter-spacing: .06em; }
-      .sx-row-live { border: 2px solid var(--primary); padding: 12px 13px; }
-      .sx-row-n { font-weight: 800; font-size: 15px; }
-      .sx-row-ask { font-size: 15px; }
-      .sx-row-ask b { font-size: 19px; }
-      .sx-row-z { font-weight: 700; }
-      .sx-now { font-size: 10px; font-weight: 800; color: #fff; background: var(--primary); padding: 2px 6px; border-radius: 99px; vertical-align: 2px; letter-spacing: .06em; text-transform: uppercase; }
-      .sx-edit { min-height: 40px; }
-      .sx-tbl { display: grid; border: 1px solid var(--divider); border-radius: 10px; overflow: hidden; font-size: 13px; }
-      .sx-th { padding: 8px 10px; background: var(--bg); font-weight: 700; color: var(--secondary-text); font-size: 12px; }
-      .sx-td { padding: 10px; border-top: 1px solid var(--divider); }
-      .sx-td-h { font-weight: 700; color: var(--secondary-text); }
-      .sx-td-on { background: rgba(3,169,244,.10); font-weight: 700; color: var(--primary-text); }
-      .sx-foot { margin-top: -4px; }
-      @media (max-width: 720px) {
-        .sx-row { grid-template-columns: minmax(0, 1fr) auto; }
-        .sx-row-h { display: none; }
-        .sx-row > :nth-child(2), .sx-row > :nth-child(3) { grid-column: 1; }
-        .sx-row > .sx-edit { grid-row: 1; grid-column: 2; }
-      }
       /* Block editor drawer */
       .sx-scrim { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 1000; }
       .sx-drawer {
@@ -4978,36 +3888,13 @@ class GttcPanel extends HTMLElement {
         display: flex; flex-direction: column;
       }
       .sx-drh { padding: 20px 24px 14px; border-bottom: 1px solid var(--divider); display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
-      .sx-x { width: 40px; height: 40px; padding: 0; }
       .sx-drb { flex: 1; overflow-y: auto; padding: 18px 24px; display: flex; flex-direction: column; gap: 14px; }
       .sx-drf { padding: 14px 24px; border-top: 1px solid var(--divider); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
       .sx-big-btn { min-height: 44px; padding: 0 20px; font-size: 15px; font-weight: 600; }
-      .sx-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-      .sx-f { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 700; color: var(--secondary-text); min-width: 0; }
-      .sx-f input { box-sizing: border-box; width: 100%; height: 44px; border: 1px solid var(--divider); border-radius: 10px; padding: 0 12px; font: inherit; font-size: 16px; background: var(--card-bg); color: var(--primary-text); }
       .sx-zones { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: -6px; }
       .sx-zone { text-align: left; display: flex; flex-direction: column; gap: 3px; padding: 11px 13px; border-radius: 12px; border: 1px solid var(--divider); background: var(--card-bg); color: var(--primary-text); font: inherit; cursor: pointer; }
       .sx-zone[aria-pressed="true"] { border: 2px solid var(--primary-text); padding: 10px 12px; background: var(--bg); }
-      .sx-zone-top { display: flex; justify-content: space-between; gap: 8px; font-size: 15px; }
-      .sx-temph { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-      .sx-chkbox { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--secondary-text); cursor: pointer; }
-      .sx-chkbox input { width: 18px; height: 18px; }
-      .sx-big { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-      .sx-big b { font-size: 52px; font-weight: 800; letter-spacing: -0.03em; min-width: 100px; text-align: center; }
-      .sx-big .sx-dim { flex: 1 1 160px; }
       .sx-step { width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--divider); background: var(--card-bg); color: var(--primary-text); font: inherit; font-size: 22px; font-weight: 600; cursor: pointer; }
-      .sx-step-l { width: 52px; height: 52px; border-radius: 14px; font-size: 26px; }
-      .sx-pc { border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--divider); }
-      .sx-pc > span { font-size: 13px; font-weight: 700; }
-      .sx-pc-heat > span { color: #d9622b; }
-      .sx-pc-cool > span { color: #2f6fd6; }
-      .sx-stepper { display: flex; align-items: center; gap: 10px; }
-      .sx-stepper b { font-size: 30px; font-weight: 800; min-width: 64px; text-align: center; }
-      .sx-pv { border: 1px solid var(--divider); border-radius: 12px; overflow: hidden; }
-      .sx-pvtabs { display: flex; gap: 4px; padding: 5px; background: var(--bg); }
-      .sx-pvtabs .sx-segbtn { flex: 1; }
-      .sx-pvb { padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
-      .sx-pvmain { font-size: 17px; font-weight: 700; line-height: 1.35; }
 
       /* Toast */
       .toast {
@@ -5024,25 +3911,6 @@ class GttcPanel extends HTMLElement {
       }
 
       /* Person entity selector */
-      .person-list { display: flex; flex-direction: column; gap: 6px; }
-      .person-empty { font-size: 13px; color: var(--secondary-text); padding: 4px 0; }
-      .person-row {
-        display: flex; align-items: center; gap: 10px;
-        padding: 8px 10px; border-radius: 8px; background: var(--bg);
-        border: 1px solid var(--divider); cursor: pointer; transition: background 0.15s;
-      }
-      .person-row:hover { background: var(--card-bg); }
-      .person-row.person-home { border-color: var(--success-color, #43a047); }
-      .person-row input[type="checkbox"] { width: 16px; height: 16px; cursor: pointer; flex-shrink: 0; accent-color: var(--primary); }
-      .person-info { flex: 1; min-width: 0; }
-      .person-name { display: block; font-size: 14px; font-weight: 500; color: var(--primary-text); }
-      .person-entity { display: block; font-size: 11px; font-family: monospace; color: var(--secondary-text); }
-      .person-badge {
-        font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 8px;
-        text-transform: lowercase; flex-shrink: 0;
-      }
-      .person-badge-home { background: #e8f5e9; color: #2e7d32; }
-      .person-badge-away { background: var(--bg); color: var(--secondary-text); border: 1px solid var(--divider); }
 
       /* Zone list */
       .zone-list { display: flex; flex-direction: column; gap: 8px; }
@@ -5068,158 +3936,27 @@ class GttcPanel extends HTMLElement {
       /* Responsive */
       @media (max-width: 600px) {
         .header { flex-direction: column; align-items: flex-start; }
-        .entry-info { flex-direction: column; gap: 4px; }
-        .day-tabs { flex-wrap: wrap; }
-        .day-tab { min-width: 42px; }
-        .day-actions { flex-direction: column; gap: 4px; }
-        .entry-actions { flex-direction: column; gap: 4px; }
       }
 
       /* ── Command Center ─────────────────────────────────────────────── */
-      .command-center { display: flex; flex-direction: column; gap: 16px; }
-
-      .cc-main-row {
-        display: grid; grid-template-columns: 1fr 270px; gap: 16px; align-items: start;
-      }
-      @media (max-width: 900px) { .cc-main-row { grid-template-columns: 1fr; } }
 
       /* Automation panel */
-      .automation-panel {
-        background: var(--card-bg); border-radius: 12px; border: 1px solid var(--divider); overflow: hidden;
-      }
-      .panel-title {
-        display: flex; align-items: center; gap: 8px; padding: 12px 16px;
-        font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
-        color: var(--secondary-text); border-bottom: 1px solid var(--divider); background: var(--bg);
-      }
-      .panel-title ha-icon { --mdc-icon-size: 15px; }
-
-      .toggle-grid {
-        display: grid; grid-template-columns: repeat(2, 1fr);
-        gap: 1px; background: var(--divider);
-      }
-      @media (max-width: 700px) { .toggle-grid { grid-template-columns: 1fr; } }
-
-      .toggle-card {
-        display: flex; align-items: center; gap: 12px; padding: 14px 16px;
-        background: var(--card-bg); transition: background 0.15s; cursor: default;
-      }
-      .toggle-card:hover { background: rgba(0,0,0,0.02); }
-      .toggle-icon-wrap { flex-shrink: 0; transition: color 0.2s; }
-      .toggle-icon-wrap ha-icon { --mdc-icon-size: 22px; }
-      .toggle-card-on .toggle-icon-wrap { color: var(--primary); }
-      .toggle-card-off .toggle-icon-wrap { color: var(--secondary-text); }
-      .icon-active { opacity: 1; }
-      .icon-idle { opacity: 0.45; }
-
-      .toggle-card-body { flex: 1; min-width: 0; }
-      .toggle-card-label { font-size: 14px; font-weight: 500; color: var(--primary-text); line-height: 1.2; }
-      .toggle-card-desc { font-size: 11px; color: var(--secondary-text); margin-top: 2px; }
-      .toggle-badge {
-        display: inline-block; margin-top: 5px;
-        font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 8px;
-      }
-      .badge-success { background: #e8f5e9; color: #2e7d32; }
-      .badge-warn    { background: #fff8e1; color: #e65100; }
-      .badge-danger  { background: #fce4ec; color: #c62828; }
-      .badge-info    { background: #e3f2fd; color: #0d47a1; }
-      .badge-neutral { background: var(--bg); color: var(--secondary-text); border: 1px solid var(--divider); }
 
       /* Quick panel */
-      .quick-panel {
-        display: flex; flex-direction: column; gap: 14px;
-        background: var(--card-bg); border-radius: 12px; border: 1px solid var(--divider);
-        padding: 14px 16px;
-      }
-      .qp-section { display: flex; flex-direction: column; gap: 6px; }
-      .qp-label {
-        font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
-        color: var(--secondary-text);
-      }
-      .qp-select {
-        padding: 7px 10px; border-radius: 8px; border: 1px solid var(--divider);
-        background: var(--bg); color: var(--primary-text); font-size: 14px; cursor: pointer; width: 100%;
-      }
-      .qp-select:focus { outline: none; border-color: var(--primary); }
 
       /* Override banner */
-      .override-banner {
-        display: flex; align-items: center; gap: 10px; padding: 10px 12px;
-        background: #fff3e0; border: 1px solid #ff9800; border-radius: 8px; color: #e65100;
-      }
-      .override-banner ha-icon { --mdc-icon-size: 20px; flex-shrink: 0; }
-      .override-info { flex: 1; }
-      .override-label { display: block; font-size: 13px; font-weight: 600; }
-      .override-sub { display: block; font-size: 11px; opacity: 0.85; }
 
       /* Mini zones */
-      .mini-zones { display: flex; flex-direction: column; gap: 4px; }
-      .mini-zone {
-        display: flex; align-items: center; gap: 7px; padding: 5px 8px;
-        border-radius: 6px; background: var(--bg); font-size: 13px;
-      }
-      .mini-zone-active {
-        background: rgba(3,169,244,0.08); font-weight: 500;
-        border: 1px solid rgba(3,169,244,0.2);
-      }
-      .mz-dot { font-size: 9px; color: var(--secondary-text); flex-shrink: 0; }
-      .mini-zone-active .mz-dot { color: var(--primary); }
-      .mz-name { flex: 1; }
-      .mz-temp { font-weight: 600; font-size: 14px; }
-      .mz-occ { font-size: 10px; padding: 1px 5px; border-radius: 6px; background: var(--divider); color: var(--secondary-text); }
-      .occ-yes { background: #e8f5e9; color: #2e7d32; }
 
       /* TOU rate */
-      .tou-rate-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-      .tou-rate-badge { font-size: 13px; font-weight: 600; padding: 4px 12px; border-radius: 8px; }
-      .tou-note { font-size: 11px; color: var(--secondary-text); }
 
       /* Schedule section card */
-      .schedule-section {
-        background: var(--card-bg); border-radius: 12px; border: 1px solid var(--divider); overflow: hidden;
-      }
-      .schedule-section-header {
-        display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
-        gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--divider); background: var(--bg);
-      }
-      .section-label {
-        display: flex; align-items: center; gap: 6px;
-        font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
-        color: var(--secondary-text);
-      }
-      .section-label ha-icon { --mdc-icon-size: 15px; }
-      .schedule-controls-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-      .schedule-section-body { padding: 16px; }
-      .schedule-section-body .day-tabs { margin-bottom: 16px; }
-      .schedule-section-body .week-overview { margin-bottom: 20px; }
 
       /* Command center footer */
-      .cc-footer { display: flex; align-items: center; gap: 12px; padding-top: 4px; }
 
       /* ── Boost buttons ─────────────────────────────────────────────────── */
-      .boost-row {
-        display: flex; gap: 10px; padding: 12px 16px 4px; flex-wrap: wrap;
-      }
-      .boost-btn {
-        display: flex; align-items: center; gap: 6px;
-        padding: 8px 16px; border-radius: 20px; border: 2px solid var(--boost-color, #888);
-        background: transparent; color: var(--boost-color, #888);
-        font-size: 13px; font-weight: 600; cursor: pointer;
-        transition: background 0.15s, color 0.15s;
-      }
-      .boost-btn:hover { background: var(--boost-color, #888); color: #fff; }
-      .boost-btn ha-icon { --mdc-icon-size: 18px; }
 
       /* ── Vacation banner ─────────────────────────────────────────────────── */
-      .vacation-banner {
-        display: flex; align-items: center; gap: 10px; padding: 10px 12px;
-        background: #e3f2fd; border-left: 3px solid #1976d2; border-radius: 6px;
-        margin: 4px 0;
-      }
-      .vacation-banner ha-icon { color: #1976d2; }
-      .vacation-btn {
-        width: 100%; justify-content: center; margin-top: 4px;
-      }
 
       /* ── Block badges ────────────────────────────────────────────────────── */
       .block-badge {
@@ -5230,141 +3967,27 @@ class GttcPanel extends HTMLElement {
       .away-badge { background: rgba(100,100,100,0.6); }
 
       /* ── Runtime chart ───────────────────────────────────────────────────── */
-      .runtime-chart { margin-top: 0; }
-      .runtime-bars {
-        display: flex; align-items: flex-end; gap: 3px;
-        height: 180px; padding: 8px 8px 28px;
-        border-bottom: 1px solid var(--divider-color, #e0e0e0);
-        position: relative; overflow-x: auto;
-      }
-      .runtime-bar-col {
-        display: flex; flex-direction: column; align-items: center; flex: 1;
-        min-width: 18px; max-width: 36px; position: relative; height: 100%;
-        justify-content: flex-end;
-      }
-      .runtime-bar-stack { display: flex; flex-direction: column-reverse; width: 100%; height: 100%; max-height: 100%; }
-      .runtime-bar { width: 100%; border-radius: 3px 3px 0 0; min-height: 2px; }
-      .heat-bar { background: #f57c00; }
-      .cool-bar { background: #0288d1; }
-      .runtime-outdoor {
-        position: absolute; width: 6px; height: 6px; border-radius: 50%;
-        background: #888; left: 50%; transform: translateX(-50%);
-      }
-      .runtime-date {
-        position: absolute; bottom: -22px; font-size: 9px;
-        color: var(--secondary-text-color, #727272); white-space: nowrap;
-        transform: rotate(-30deg); transform-origin: top center;
-      }
-      .runtime-note {
-        font-size: 11px; color: var(--secondary-text-color, #888); padding: 4px 8px;
-      }
-      .range-selector { display: flex; gap: 4px; margin-left: auto; }
-      .range-btn {
-        padding: 2px 8px; border-radius: 12px; border: 1px solid var(--divider-color, #ccc);
-        background: transparent; font-size: 11px; cursor: pointer;
-        color: var(--secondary-text-color, #555);
-      }
-      .range-btn.active {
-        background: var(--primary-color, #03a9f4); color: #fff; border-color: var(--primary-color, #03a9f4);
-      }
 
       /* ── Season strip ────────────────────────────────────────────────────── */
-      .season-strip {
-        display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
-        padding: 10px 14px; margin-bottom: 16px; border-radius: 12px;
-        background: var(--card-bg); border: 1px solid var(--divider);
-      }
-      .season-strip-suggest { border-color: #f9a825; background: color-mix(in srgb, #f9a825 10%, var(--card-bg)); }
-      .season-seg { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--bg); border: 1px solid var(--divider); }
-      .season-seg-btn {
-        display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent;
-        color: var(--secondary-text); font: inherit; font-size: 14px; font-weight: 600;
-        padding: 7px 16px; border-radius: 999px; cursor: pointer;
-      }
-      .season-seg-btn ha-icon { --mdc-icon-size: 16px; }
-      .season-seg-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-      .season-seg-btn.seg-heat[aria-pressed="true"] { background: #e65100; color: #fff; }
-      .season-seg-btn.seg-cool[aria-pressed="true"] { background: #0277bd; color: #fff; }
-      .season-seg-btn.seg-both[aria-pressed="true"] { background: linear-gradient(90deg, #e65100, #0277bd); color: #fff; }
-      .hc-note { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--secondary-text);
-        background: var(--secondary-background-color, rgba(0,0,0,.04)); border-radius: 8px; padding: 8px 12px; margin-top: 10px; }
-      .hc-note ha-icon { --mdc-icon-size: 16px; flex: none; }
+
       .block-badge.gap-badge { background: rgba(0,0,0,.28); }
-      .season-meta { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--secondary-text); min-width: 0; }
-      .season-meta b { color: var(--primary-text); font-weight: 600; }
-      .season-meter { display: block; width: 140px; height: 4px; border-radius: 2px; background: var(--divider); overflow: hidden; }
-      .season-meter i { display: block; height: 100%; background: #f9a825; }
-      .season-cta { margin-left: auto; }
       .heat-badge { background: rgba(230,81,0,0.75); }
       .clamp-badge { background: rgba(0,0,0,0.45); }
-      .entry-temp-kind { font-size: 11px; font-weight: 600; margin-left: 6px; color: var(--secondary-text); text-transform: uppercase; letter-spacing: .04em; }
-      .entry-other { font-size: 12px; color: var(--secondary-text); }
-      .entry-clamp { font-size: 12px; color: #b26a00; }
-      .form-label-now { font-size: 11px; font-weight: 600; color: var(--primary); margin-left: 4px; }
 
       /* ── v2.3 shell ──────────────────────────────────────────────────────── */
       @media (max-width: 560px) {
-        .strip-preset { margin-left: 0; width: 100%; }
-        .strip-preset select { flex: 1; min-width: 0; }
-        .hero-temp { font-size: 48px; }
         .today-timeline .block-badge { display: none; }
         .today-timeline .timeline-block { padding: 0 1px; }
         .today-timeline .timeline-block .block-temp { font-size: 12px; }
       }
-      .status-live { cursor: pointer; font: inherit; font-size: 12px; color: var(--secondary-text); }
-      .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success); display: inline-block; }
-      .strip-preset { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 13px; color: var(--secondary-text); }
-      .season-cta + .strip-preset { margin-left: 0; }
-      .strip-preset select { font: inherit; font-size: 14px; font-weight: 600; padding: 6px 10px; border-radius: 8px;
-        border: 1px solid var(--divider); background: var(--card-bg); color: var(--primary-text); }
-      .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--secondary-text); }
 
       /* ── Now ─────────────────────────────────────────────────────────────── */
-      .now-grid { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px; }
+
       .now-today { grid-column: 1 / -1; }
-      @media (max-width: 820px) { .now-grid { grid-template-columns: minmax(0, 1fr); } }
-      .now-card { background: var(--card-bg); border: 1px solid var(--divider); border-radius: 12px; padding: 16px;
-        display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-      .hero-row { display: flex; align-items: flex-end; gap: 20px; flex-wrap: wrap; }
-      .hero-temp { font-size: 56px; font-weight: 600; line-height: 1; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
-      .hero-temp small { font-size: 24px; color: var(--secondary-text); }
-      .hero-goal { display: flex; flex-direction: column; gap: 3px; padding-bottom: 4px; }
-      .hero-goal-num { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
-      .hero-why { font-size: 13px; color: var(--secondary-text); }
-      .hero-action { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--secondary-text); }
-      .hero-action.is-heat { color: #e65100; }
-      .hero-action.is-cool { color: #0277bd; }
-      .now-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: 10px; font-size: 13px; }
-      .now-banner ha-icon { --mdc-icon-size: 18px; flex-shrink: 0; }
-      .now-banner span { flex: 1; min-width: 160px; }
-      .now-banner .btn { margin-left: auto; }
-      .banner-hold { background: color-mix(in srgb, #ff9800 14%, var(--card-bg)); }
-      .banner-vacation { background: color-mix(in srgb, #1976d2 12%, var(--card-bg)); }
-      .banner-windows { background: color-mix(in srgb, #fbc02d 16%, var(--card-bg)); }
       .rooms { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
       .room { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 10px; border-radius: 10px;
         border: 1px solid var(--divider); background: transparent; color: var(--primary-text); font: inherit; text-align: left; cursor: pointer; }
       .room:disabled { cursor: default; }
-      .room-active { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
-      .room-outside { cursor: default; }
-      .room-name { font-size: 12px; color: var(--secondary-text); }
-      .room-temp { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
-      .action-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-      .action-tile { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px; border-radius: 10px;
-        border: 1px solid var(--divider); background: transparent; color: var(--primary-text); font: inherit; cursor: pointer; text-align: left; }
-      .action-tile:hover { border-color: var(--primary); }
-      .action-tile b { font-size: 18px; font-variant-numeric: tabular-nums; }
-      .action-tile span { font-size: 12px; color: var(--secondary-text); }
-      .tile-heat b { color: #e65100; }
-      .tile-cool b { color: #0277bd; }
-      .auto-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-      .auto-chip { font: inherit; font-size: 12px; font-weight: 500; padding: 5px 11px; border-radius: 999px; cursor: pointer;
-        border: 1px solid var(--divider); background: transparent; color: var(--secondary-text); }
-      .auto-chip::before { content: "○ "; }
-      .auto-chip.chip-on { color: var(--primary-text); border-color: var(--success); background: color-mix(in srgb, var(--success) 12%, transparent); }
-      .auto-chip.chip-on::before { content: "● "; color: var(--success); }
-      .auto-chip:disabled { opacity: .5; }
-      .today-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
       .today-timeline { height: 48px; flex: none; }
       .today-timeline .timeline-block .block-temp { font-size: 13px; }
       .today-axis { position: relative; height: 14px; font-size: 11px; color: var(--secondary-text); }
@@ -5373,54 +3996,21 @@ class GttcPanel extends HTMLElement {
       .today-axis span:last-child { transform: translateX(-100%); }
 
       /* ── History ─────────────────────────────────────────────────────────── */
-      .history-tab { display: flex; flex-direction: column; gap: 16px; }
-      .history-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; align-items: start; }
-      @media (max-width: 820px) { .history-row { grid-template-columns: minmax(0, 1fr); } }
-      .log-list { list-style: none; margin: 0; padding: 0 8px 8px; max-height: 420px; overflow-y: auto; }
-      .log-row { display: grid; grid-template-columns: 110px 1fr auto 80px; gap: 10px; padding: 7px 4px; font-size: 13px;
-        border-top: 1px solid var(--divider); font-variant-numeric: tabular-nums; }
-      .log-row:first-child { border-top: 0; }
-      .log-current { font-weight: 600; }
-      .log-when, .log-dur { color: var(--secondary-text); }
-      .log-dur { text-align: right; }
-      .log-temp { font-weight: 600; }
-      .rt-bars { display: flex; align-items: stretch; gap: 4px; height: 210px; padding: 8px 8px 0; }
-      .rt-col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-      .rt-stack { flex: 1; display: flex; flex-direction: column-reverse; }
-      .rt-bar { width: 100%; min-height: 2px; }
-      .rt-stack .rt-bar:last-child { border-radius: 3px 3px 0 0; }
-      .rt-label, .rt-out { font-size: 10px; text-align: center; color: var(--secondary-text); white-space: nowrap; overflow: hidden; }
-      .rt-out { color: var(--secondary-text); opacity: .8; }
-      details.debug-card > summary { cursor: pointer; list-style: revert; }
 
       /* ── Settings ────────────────────────────────────────────────────────── */
-      .settings-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); background: var(--card-bg);
-        border: 1px solid var(--divider); border-radius: 12px; overflow: hidden; }
-      .set-nav { display: flex; flex-direction: column; gap: 2px; padding: 10px; border-right: 1px solid var(--divider); }
-      .set-nav-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; border: 0;
-        background: transparent; color: var(--secondary-text); font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
-      .set-nav-item ha-icon { --mdc-icon-size: 18px; }
-      .set-nav-item.active { background: var(--bg); color: var(--primary-text); font-weight: 600; }
-      .set-nav-dot { width: 7px; height: 7px; border-radius: 50%; background: #f9a825; margin-left: auto; }
-      @media (max-width: 720px) {
-        .settings-layout { grid-template-columns: minmax(0, 1fr); }
-        .set-nav { flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--divider); }
-      }
-      .set-pane { padding: 18px 20px 24px; display: flex; flex-direction: column; gap: 0; min-width: 0; }
-      .set-title { margin: 0 0 10px; font-size: 18px; font-weight: 600; }
+
       .set-lede { margin: 0 0 12px; font-size: 13px; color: var(--secondary-text); max-width: 64ch; }
       .set-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 20px; align-items: center;
         padding: 14px 0; border-top: 1px solid var(--divider); }
       .set-row-stack { grid-template-columns: minmax(0, 1fr); }
       .set-row label { font-size: 14px; font-weight: 600; }
       .set-row-off { opacity: .45; }
-      .set-row-dirty .set-num, .set-row-dirty .set-select, .set-row-dirty .set-entity { border-color: #f9a825; background: color-mix(in srgb, #f9a825 10%, var(--card-bg)); }
+      .set-row-dirty .set-num, .set-row-dirty .set-entity { border-color: #f9a825; background: color-mix(in srgb, #f9a825 10%, var(--card-bg)); }
       .set-row-dirty label::after { content: " •"; color: #f9a825; }
       .set-control { display: flex; align-items: center; gap: 8px; justify-self: end; flex-wrap: wrap; justify-content: flex-end; }
-      .set-control-list { flex-direction: column; align-items: stretch; }
       .set-num { width: 84px; text-align: right; font: inherit; font-size: 16px; font-variant-numeric: tabular-nums; padding: 6px 8px;
         border: 1px solid var(--divider); border-radius: 8px; background: var(--card-bg); color: var(--primary-text); }
-      .set-select, .set-entity { font: inherit; font-size: 16px; padding: 6px 8px; border: 1px solid var(--divider); border-radius: 8px;
+      .set-entity { font: inherit; font-size: 16px; padding: 6px 8px; border: 1px solid var(--divider); border-radius: 8px;
         background: var(--card-bg); color: var(--primary-text); max-width: 100%; }
       .set-entity { width: 300px; font-family: var(--code-font-family, monospace); font-size: 14px; }
       .set-unit { font-size: 13px; color: var(--secondary-text); }
@@ -5442,9 +4032,6 @@ class GttcPanel extends HTMLElement {
         .set-control { justify-self: start; justify-content: flex-start; }
         .set-reading { text-align: left; }
         .set-entity { width: 100%; }
-        .action-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-        .log-row { grid-template-columns: 80px 1fr auto; }
-        .log-dur { display: none; }
       }
 
       /* ── v2.7 kit: one shell shared with First Words and Kitchen ───────── */
@@ -5453,84 +4040,38 @@ class GttcPanel extends HTMLElement {
       .header-left { flex-direction: column; align-items: flex-start; gap: 2px; }
       .hd-eyebrow { font-size: 13px; font-weight: 600; color: var(--secondary-text); }
       .header h1 { font-size: 34px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; }
-      .status-item { border: 0; background: var(--card-bg); border-radius: 999px; padding: 6px 12px; }
-      .eyebrow { font-size: 13px; letter-spacing: 0; text-transform: none; font-weight: 600; }
-      .card-h { margin: 0; font-size: 17px; font-weight: 700; }
-      .link-btn { border: 0; background: none; padding: 6px 2px; font: inherit; font-size: 15px; font-weight: 600; color: var(--gt-accent); cursor: pointer; }
       .dim { color: var(--secondary-text); font-weight: 500; }
 
       /* surfaces: fill, no outline; cards never nest */
 :host { min-height: 100vh; }
-      .now-card, .week-overview, .day-detail, .season-strip, .status-error-box, .sx-card, .stat-card, .chart-card,
-      .status-card, .debug-card, .settings-card, .automation-panel, .quick-panel, .schedule-section, .settings-layout {
+      .status-error-box, .settings-card {
         border: 0; border-radius: 20px; }
-      .sx-pv { border: 0; background: var(--bg); border-radius: 16px; }
       .sx-plan { border-color: transparent; border-radius: 20px; }
       .sx-plan-on { border-color: var(--primary-text); }
-      .sx-lbl, .sx-row-h, .stat-label { text-transform: none; letter-spacing: 0; font-size: 13px; }
-      .season-seg { border: 0; }
-      .season-seg-btn.seg-heat[aria-pressed="true"] { background: var(--gt-heat); }
-      .season-seg-btn.seg-cool[aria-pressed="true"] { background: var(--gt-cool); }
-      .season-seg-btn.seg-both[aria-pressed="true"] { background: linear-gradient(90deg, var(--gt-heat), var(--gt-cool)); }
-      .entry-card, .room, .action-tile, .sx-zone, .sx-pc { border-color: transparent; border-radius: 16px; background: var(--bg); }
+      .room, .sx-zone { border-color: transparent; border-radius: 16px; background: var(--bg); }
       .btn { border-radius: 999px; }
       .btn-primary, .btn-add { background: var(--gt-ink); color: var(--gt-surface); border-color: var(--gt-ink); }
       .btn-outline { color: var(--primary-text); border-color: var(--divider); }
       .btn-outline:hover { background: var(--bg); color: var(--primary-text); }
-      .preset-select, .mode-select, .strip-preset select { border-radius: 12px; }
+      .mode-select { border-radius: 12px; }
 
       /* tabs: underline on a wide screen, a bottom bar on a phone */
       @media (max-width: 700px) {
         .header { padding-top: 20px; flex-direction: row; align-items: flex-end; justify-content: space-between; }
-        .status-item { font-size: 12px; padding: 5px 10px; }
       }
 
       /* Now: the number first */
-      .now-grid { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 12px; align-items: start; }
-      .now-hero { padding: 4px 4px 12px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-      .now-hero .hero-temp { font-size: 96px; font-weight: 800; letter-spacing: -0.05em; line-height: .9; }
-      .now-hero .hero-temp small { font-size: 40px; font-weight: 700; vertical-align: top; margin-left: 2px; }
-      .hero-line { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 700; margin-top: 6px; }
-      .hero-line ha-icon { --mdc-icon-size: 20px; color: var(--secondary-text); }
-      .hero-line.is-heat ha-icon { color: var(--gt-heat); }
-      .hero-line.is-cool ha-icon { color: var(--gt-cool); }
-      .now-hero .hero-why { margin: 0; font-size: 15px; color: var(--secondary-text); }
-      .now-rooms { padding: 4px 16px; gap: 0; }
-      .room-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 0;
-        border: 0; border-top: 1px solid var(--divider); background: none; color: var(--primary-text);
-        font: inherit; font-size: 16px; text-align: left; cursor: pointer; width: 100%; }
-      .room-row:first-child { border-top: 0; }
-      .room-row:disabled { cursor: default; opacity: 1; }
-      .room-row .room-name { font-size: 16px; font-weight: 600; color: var(--primary-text); }
-      .room-row .room-name i { font-style: normal; font-size: 13px; font-weight: 500; color: var(--secondary-text); }
-      .room-row .room-temp { font-size: 16px; font-weight: 700; }
-      .now-today, .now-actions { grid-column: 1 / -1; }
-      .today-head { display: flex; justify-content: space-between; align-items: baseline; }
+
+      .now-today { grid-column: 1 / -1; }
       .today-timeline { height: 40px; border-radius: 12px; }
       .today-timeline .timeline-block { top: 0; bottom: 0; border-radius: 0; box-shadow: none; border-right: 2px solid var(--card-bg); box-sizing: border-box; }
       .timeline-block .block-temp, .timeline-block .block-time { text-shadow: none; }
       .now-line { background: var(--primary-text); width: 3px; border-radius: 2px; opacity: 1; }
-      .now-actions { background: none; padding: 0; }
-      .action-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-      .action-tile { background: var(--card-bg); padding: 14px; min-height: 76px; justify-content: center; }
-      .action-tile b { font-size: 20px; font-weight: 800; }
-      .action-tile.tile-heat b { color: var(--gt-heat); }
-      .action-tile.tile-cool b { color: var(--gt-cool); }
-      .action-tile span { font-size: 13px; font-weight: 600; color: var(--primary-text); }
-      .now-banner { border-radius: 14px; }
-      .banner-season { background: color-mix(in srgb, var(--gt-cool) 12%, var(--card-bg)); }
-      @media (max-width: 820px) { .now-grid { grid-template-columns: minmax(0, 1fr); } }
-      @media (max-width: 560px) { .action-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } .action-tile { padding: 12px; } }
 
       /* Settings: season and automations first */
-      .set-top { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }
-      .set-top .season-strip { margin: 0; }
-      .set-autos { gap: 12px; }
-      .auto-chip { border-radius: 999px; }
 
       /* Schedule segments carry their own ink now */
       .sx-seg { text-shadow: none; }
-      .sx-seg-n { text-transform: none; letter-spacing: 0; font-size: 13px; }
 
       /* The block editor is a bottom sheet on a phone */
       @media (max-width: 700px) {
@@ -5580,36 +4121,12 @@ class GttcPanel extends HTMLElement {
       @media (min-width: 900px) { .nw-cols { grid-template-columns: minmax(0, 420px) minmax(0, 1fr); align-items: start; } }
       .nw-dialcard { padding: 14px 14px 18px; display: flex; flex-direction: column; align-items: center; gap: 10px; }
       .dial { width: 100%; max-width: 340px; height: auto; display: block; }
-      .dial .dial-h { cursor: pointer; }
-      .nw-ctl { display: flex; align-items: center; justify-content: center; gap: 14px; width: 100%; }
       .nw-step { width: 64px; height: 64px; flex: none; border-radius: 999px; border: 0; background: var(--bg); color: var(--primary-text);
         display: flex; align-items: center; justify-content: center; cursor: pointer; }
       .nw-step ha-icon { --mdc-icon-size: 28px; }
       .nw-step:disabled { opacity: .35; cursor: default; }
-      .nw-pill { height: 48px; min-width: 96px; padding: 0 16px; border-radius: 999px; border: 0; background: var(--bg); color: var(--primary-text);
-        display: inline-flex; align-items: center; justify-content: center; gap: 8px; font: 800 18px Inter, system-ui, sans-serif; cursor: pointer; }
-      .nw-pill ha-icon { --mdc-icon-size: 20px; color: var(--secondary-text); }
-      .nw-pill-hold { background: #fdf0e4; color: #9a3412; padding-right: 6px; cursor: default; }
-      :host([dark]) .nw-pill-hold { background: #3a2417; color: #ffb48a; }
-      .nw-pill-hold ha-icon { color: inherit; }
-      .nw-pill-x { width: 36px; height: 36px; border-radius: 999px; border: 0; background: var(--card-bg); color: inherit;
-        display: flex; align-items: center; justify-content: center; cursor: pointer; }
-      .nw-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-      .nw-modes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 6px; }
-      .nw-mode { border: 0; border-radius: 16px; height: 68px; background: none; color: var(--primary-text); cursor: pointer;
-        display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; font: 700 14px Inter, system-ui, sans-serif; }
-      .nw-mode ha-icon { --mdc-icon-size: 22px; }
-      .nw-mode.on { background: var(--primary-text); color: var(--card-bg); }
-      .nw-mode-heat.on { background: var(--gt-heat); color: #fff; }
-      .nw-mode-cool.on { background: var(--gt-cool); color: #fff; }
-      :host([dark]) .nw-mode-heat.on, :host([dark]) .nw-mode-cool.on, :host([dark]) .sx2 .sx-v-heat[aria-pressed="true"],
+      :host([dark]) .sx2 .sx-v-heat[aria-pressed="true"],
       :host([dark]) .sx2 .sx-v-cool[aria-pressed="true"], :host([dark]) .st-pp-heat, :host([dark]) .st-pp-cool { color: #0f1115; }
-      .nw-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-      .nw-tile { border: 0; padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-      .nw-tile ha-icon { --mdc-icon-size: 20px; color: var(--secondary-text); }
-      .nw-tile b { font-size: 16px; font-weight: 800; line-height: 1.15; overflow-wrap: anywhere; }
-      .nw-tile span { font-size: 12px; font-weight: 600; color: var(--secondary-text); }
-      .nw-tile:disabled { cursor: default; }
       .nw-rooms { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 8px; }
       .nw-room { border: 0; padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
       .nw-room span { font-size: 13px; font-weight: 600; color: var(--secondary-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -5618,12 +4135,6 @@ class GttcPanel extends HTMLElement {
       .nw-room:disabled { opacity: 1; }
       .nw-dot { width: 10px; height: 10px; border-radius: 999px; flex: none; }
       .now-today { padding: 14px; }
-      .nw-acts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-      .nw-act { border: 0; height: 72px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; }
-      .nw-act b { font-size: 22px; font-weight: 800; }
-      .nw-act span { font-size: 12px; font-weight: 600; color: var(--secondary-text); }
-      .nw-act ha-icon { --mdc-icon-size: 22px; }
-      .nw-act.tile-heat b { color: var(--gt-heat); } .nw-act.tile-cool b { color: var(--gt-cool); }
 
       /* Schedule */
       .sx2 { display: flex; flex-direction: column; gap: 12px; }
@@ -5813,16 +4324,6 @@ class GttcPanel extends HTMLElement {
       .st-cap ha-icon { --mdc-icon-size: 12px; }
       .st-both .st-cap { color: var(--secondary-text); opacity: 1; }
       .st-both .st-ss:last-child .st-cap { color: var(--gt-cool); opacity: .85; }
-      .st-goals { display: grid; grid-template-columns: 62px minmax(0, 1fr) minmax(0, 1fr); gap: 8px; align-items: center; }
-      .st-colh, .st-rowh { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; color: var(--secondary-text); }
-      .st-colh { justify-content: center; }
-      .st-colh ha-icon, .st-rowh ha-icon { --mdc-icon-size: 16px; }
-      .st-rowh.c-heat { color: var(--gt-heat); } .st-rowh.c-cool { color: var(--gt-cool); }
-      .st-goal { position: relative; height: 50px; border-radius: 14px; border: 0; font: 800 21px Inter, system-ui, sans-serif; cursor: pointer;
-        display: flex; align-items: center; justify-content: center; gap: 6px; }
-      .st-goal-plan { background: var(--bg); color: var(--primary-text); font-size: 16px; }
-      .st-goal-plan ha-icon { --mdc-icon-size: 18px; }
-      .st-flag { position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 999px; background: #fff; box-shadow: 0 0 0 2px #ea580c; }
       .st-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
       .st-mini { text-align: left; }
       .st-pic { display: flex; align-items: center; gap: 4px; }
@@ -5835,16 +4336,13 @@ class GttcPanel extends HTMLElement {
       .st-path { display: flex; align-items: center; gap: 6px; border: 0; background: none; padding: 0; cursor: pointer; color: var(--primary-text); font: inherit; }
       .st-pp { height: 40px; padding: 0 12px; border-radius: 999px; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 800; color: #fff; flex: none; }
       .st-pp ha-icon { --mdc-icon-size: 16px; }
-      .st-pp-heat { background: var(--gt-heat); } .st-pp-cool { background: var(--gt-cool); } .st-pp-both { background: var(--primary-text); color: var(--card-bg); }
+      .st-pp-heat { background: var(--gt-heat); } .st-pp-cool { background: var(--gt-cool); }
       .st-arrow { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 28px; }
       .st-arrow b { font-size: 14px; font-weight: 800; }
       .st-arrow ha-icon { --mdc-icon-size: 14px; display: none; }
       .st-arrow i { width: 100%; height: 2px; background: var(--primary-text); position: relative; }
       .st-arrow i::before, .st-arrow i::after { content: ""; position: absolute; top: -4px; width: 8px; height: 8px; border: solid var(--primary-text); border-width: 2px 2px 0 0; }
       .st-arrow i::after { right: 0; transform: rotate(45deg); } .st-arrow i::before { left: 0; transform: rotate(-135deg); }
-      .st-inrow { display: flex; align-items: center; gap: 10px; background: var(--bg); border-radius: 14px; padding: 10px 12px; }
-      .st-inrow b { flex: 1; font-size: 14px; font-weight: 700; }
-      .st-inrow ha-icon { --mdc-icon-size: 18px; color: var(--secondary-text); }
       .st-label { font-size: 13px; font-weight: 800; color: var(--secondary-text); margin-bottom: -4px; }
       .st-three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
       .st-four { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
@@ -5877,7 +4375,7 @@ class GttcPanel extends HTMLElement {
       .st-sheet .set-control { display: flex; align-items: center; gap: 8px; flex: none; }
       .st-sheet .set-num { width: 84px; height: 44px; border-radius: 12px; border: 0; background: var(--bg); color: var(--primary-text);
         font: 800 18px Inter, system-ui, sans-serif; text-align: center; box-sizing: border-box; }
-      .st-sheet .set-select, .st-sheet .set-entity { height: 44px; border-radius: 12px; border: 0; background: var(--bg); color: var(--primary-text);
+      .st-sheet .set-entity { height: 44px; border-radius: 12px; border: 0; background: var(--bg); color: var(--primary-text);
         font: 600 16px Inter, system-ui, sans-serif; padding: 0 12px; max-width: 100%; }
       .st-sheet .set-unit { font-size: 13px; font-weight: 700; color: var(--secondary-text); }
       .st-sheet .set-range { accent-color: var(--primary-text); width: 150px; }

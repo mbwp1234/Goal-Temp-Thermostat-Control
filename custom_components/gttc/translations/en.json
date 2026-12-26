@@ -46,8 +46,8 @@
           "away_temp": "Away Temperature",
           "manual_override_minutes": "Manual Override Duration",
           "outdoor_temp_sensor": "Outdoor Temperature Sensor (for heat pump optimization & season detection)",
-          "cooling_comfort": "Cooling Comfort Temperature (°F when AC is running, default 75°F)",
-          "cooling_away_temp": "Cooling Away Temperature (°F when nobody is home in summer, default 78°F)",
+          "cooling_comfort": "Cooling Comfort Temperature (°F when AC is running, default 74°F)",
+          "cooling_away_temp": "Cooling Away Temperature (°F when nobody is home in summer, default 76°F)",
           "seasonal_recommend_hours": "Hours of sustained conditions before season switch is recommended (default 12h)"
         }
       }
@@ -56,7 +56,7 @@
       "thermostat_not_found": "Thermostat entity not found",
       "thermostat_unavailable": "Thermostat is currently unavailable",
       "invalid_temp_range": "Minimum temperature must be less than maximum",
-      "away_temp_out_of_range": "Away temperature must be within min/max range",
+      "away_temp_out_of_range": "Must be within the minimum and maximum temperature",
       "name_required": "Zone name is required"
     },
     "abort": {
@@ -136,8 +136,11 @@
       }
     },
     "error": {
-      "away_temp_out_of_range": "Away temperature must be within min/max range",
+      "away_temp_out_of_range": "Must be within the minimum and maximum temperature",
       "name_required": "Zone name is required"
+    },
+    "abort": {
+      "not_running": "GTTC is not running, so there is nothing to change. Check the thermostat, then try again."
     }
   }
 }
