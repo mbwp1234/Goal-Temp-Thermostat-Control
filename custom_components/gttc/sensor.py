@@ -21,8 +21,6 @@ from .const import (
     OUTDOOR_COLD_THRESHOLD,
     OUTDOOR_MILD_THRESHOLD,
     OVERRIDE_SOURCE_PHYSICAL,
-    SEASON_COOLING,
-    SEASON_HEATING,
     SEASONAL_SWITCH_MARGIN,
 )
 from .coordinator import GTTCCoordinator
@@ -193,6 +191,7 @@ class SeasonRecommendationSensor(CoordinatorEntity, SensorEntity):
       "Heating Recommended"  — the house has sat below the heat goal on a cold day (AC idle) for >= threshold hours
       "No Change"            — conditions have not been sustained long enough
       "No Outdoor Sensor"    — no outdoor sensor configured, cannot assess
+      "Outdoor Sensor Unavailable" — one is configured but has no reading
     """
 
     _attr_has_entity_name = True
@@ -209,7 +208,7 @@ class SeasonRecommendationSensor(CoordinatorEntity, SensorEntity):
         if not coord.outdoor_temp_sensor:
             return "No Outdoor Sensor"
         if coord._outdoor_temp is None:
-            return "No Outdoor Sensor"
+            return "Outdoor Sensor Unavailable"
         if coord.suggest_season_switch:
             return {
                 "cooling": "Cooling Recommended",

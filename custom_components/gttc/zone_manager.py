@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -97,6 +98,8 @@ class ZoneManager:
 
         if sensor_entity in zone.sensor_entities:
             zone.sensor_entities.remove(sensor_entity)
+            if not zone.sensor_entities:
+                zone.current_temp = None  # no sensor left, so no reading
             return True
         return False
 
@@ -179,7 +182,10 @@ class ZoneManager:
     def update_zone_temperature(self, zone_id: str) -> float | None:
         """Calculate average temperature for a zone from its sensors."""
         zone = self.zones.get(zone_id)
-        if not zone or not zone.sensor_entities:
+        if not zone:
+            return None
+
+        if not zone.sensor_entities:
             return None
 
         temps = []
@@ -187,7 +193,9 @@ class ZoneManager:
             try:
                 state = self.hass.states.get(entity_id)
                 if state and state.state not in ("unknown", "unavailable"):
-                    temps.append(float(state.state))
+                    value = float(state.state)
+                    if math.isfinite(value):
+                        temps.append(value)
             except (ValueError, TypeError):
                 _LOGGER.debug("Could not parse temp from %s", entity_id)
 
@@ -202,21 +210,27 @@ class ZoneManager:
     def update_zone_occupancy(self, zone_id: str) -> bool | None:
         """Check occupancy status for a zone from its binary sensors."""
         zone = self.zones.get(zone_id)
-        if not zone or not zone.occupancy_sensor_entities:
+        if not zone:
+            return None
+        if not zone.occupancy_sensor_entities:
             zone.is_occupied = None
             return None
 
+        heard = False
         for entity_id in zone.occupancy_sensor_entities:
             try:
                 state = self.hass.states.get(entity_id)
                 if state and state.state == "on":
                     zone.is_occupied = True
                     return True
+                if state and state.state == "off":
+                    heard = True
             except Exception as err:
                 _LOGGER.debug("Error reading occupancy sensor %s: %s", entity_id, err)
 
-        zone.is_occupied = False
-        return False
+        # Every sensor offline is "don't know", which must not read as empty
+        zone.is_occupied = False if heard else None
+        return zone.is_occupied
 
     def update_all_zones(self) -> None:
         """Update temperatures and occupancy for all zones."""
@@ -242,6 +256,8 @@ class ZoneManager:
                 self.zones[zone.id] = zone
             except Exception as err:
                 _LOGGER.warning("Skipping invalid zone data %s: %s", data, err)
+        if self._active_zone_id not in self.zones:
+            self._active_zone_id = next(iter(self.zones), None)
 
     def save_zones(self) -> list[dict[str, Any]]:
         return [zone.to_dict() for zone in self.zones.values()]
