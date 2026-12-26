@@ -42,10 +42,10 @@ A zone-aware thermostat integration for Home Assistant (HACS). GTTC steers your 
 
 A **Climate** entry appears in the sidebar:
 
-- **Now** — the zone temperature on a dial zoomed to the goal, − / + to hold, Heat · Heat·Cool · Cool · Off, the plan (Home · Away · Sleep), each zone's temperature, today's plan, and every room on one 24-hour chart. The chart pins at the top while the room list scrolls under it; the row passing beneath lights its own line
+- **Now** — the zone temperature on a dial zoomed to the goal, − / + to hold, the mode, a row of plans, a tile per room with its last day, and today's plan. Tap a room for every room on one 24-hour chart, with humidity
 - **Schedule** — every plan, the week as colour bars, and a sheet to edit a block; each save is one undo step
-- **History** — heating/cooling time per day against the outside temperature, by week or by year, and inside against outside over the last 24 hours; tap a chart to read it
-- **Settings** — goals, range, hold length, the season switch, zones, windows, the outdoor sensor, away-until-a-date, and the rooms drawn on Now (a temperature sensor each, humidity optional)
+- **History** — heating/cooling time today and per day against the outside temperature, by week or by year; tap or slide on a chart to read it
+- **Settings** — away temperatures, vacation, hold length, limits, the season switch, floors, rooms, windows and the outdoor sensor; each row opens its own sheet
 
 ## Entities Created
 
@@ -132,8 +132,7 @@ Each zone can have multiple temperature sensors. The integration averages all av
 
 In the sidebar panel's **Settings** tab:
 
-- **Goals** — Away temperatures for heat and cool, the Heat/Cool gap, the cooling backup goal
-- **Range** — The lowest and highest the wall is ever set to
-- **Changes** — How long a hold lasts
-- **Season switch** — Automatic switching, how long to wait, and the Heat/Cool settings
-- **Rooms, Windows, Outside** — Zones and their sensors, window/door sensors, the outdoor temperature sensor
+- **Away** — Temperatures for heat and cool while away
+- **Follow plan, Vacation, Hold, Limits** — The schedule itself, away until a date, how long a hold lasts, and the lowest and highest the wall is ever set to
+- **Auto season** — Automatic switching, how long to wait, when cooling is locked out, and the Heat/Cool gap
+- **Floors, Rooms, Windows, Outside** — Zones and their sensors, the rooms drawn on Now, window/door sensors, the outdoor temperature sensor
