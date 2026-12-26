@@ -42,14 +42,10 @@ class ScheduleSwitch(CoordinatorEntity, SwitchEntity):
         return self.coordinator.schedule_enabled
 
     async def async_turn_on(self, **kwargs) -> None:
-        self.coordinator.set_schedule_enabled(True)
-        await self.coordinator.async_save()
-        self.async_write_ha_state()
+        await self.coordinator.async_set_schedule_enabled(True)
 
     async def async_turn_off(self, **kwargs) -> None:
-        self.coordinator.set_schedule_enabled(False)
-        await self.coordinator.async_save()
-        self.async_write_ha_state()
+        await self.coordinator.async_set_schedule_enabled(False)
 
 
 class WindowsOpenSwitch(CoordinatorEntity, SwitchEntity):
@@ -84,19 +80,11 @@ class WindowsOpenSwitch(CoordinatorEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs) -> None:
         self.coordinator.windows_open_override = True
-        await self.coordinator.async_save()
-        self.coordinator.async_set_updated_data(
-            self.coordinator._build_state_dict()
-        )
-        self.async_write_ha_state()
+        await self.coordinator.async_apply()
 
     async def async_turn_off(self, **kwargs) -> None:
         self.coordinator.windows_open_override = False
-        await self.coordinator.async_save()
-        self.coordinator.async_set_updated_data(
-            self.coordinator._build_state_dict()
-        )
-        self.async_write_ha_state()
+        await self.coordinator.async_apply()
 
 
 class AutoSeasonSwitch(CoordinatorEntity, SwitchEntity):
@@ -104,7 +92,7 @@ class AutoSeasonSwitch(CoordinatorEntity, SwitchEntity):
 
     When on, the coordinator will switch the season once outdoor conditions
     have been opposite to the current season for at least the configured
-    threshold (default 3 hours), instead of only surfacing a recommendation.
+    threshold, instead of only surfacing a recommendation.
     """
 
     _attr_has_entity_name = True
@@ -131,10 +119,8 @@ class AutoSeasonSwitch(CoordinatorEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs) -> None:
         self.coordinator.auto_season_switch = True
-        await self.coordinator.async_save()
-        self.async_write_ha_state()
+        await self.coordinator.async_apply()
 
     async def async_turn_off(self, **kwargs) -> None:
         self.coordinator.auto_season_switch = False
-        await self.coordinator.async_save()
-        self.async_write_ha_state()
+        await self.coordinator.async_apply()

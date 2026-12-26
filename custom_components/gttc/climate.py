@@ -92,6 +92,13 @@ class GTTCClimate(CoordinatorEntity, ClimateEntity):
             return UnitOfTemperature.CELSIUS
         return UnitOfTemperature.FAHRENHEIT
 
+    # Shown live, but not worth a recorder row: each has its own sensor, or
+    # never changes. They moved most cycles and rewrote the attribute blob.
+    _unrecorded_attributes = frozenset({
+        ATTR_ZONE_DETAILS, ATTR_ZONE_TEMPS, ATTR_ALL_ZONES, ATTR_OVERRIDE_REMAINING,
+        "heat_cool_min_gap",
+    })
+
     @property
     def _banded(self) -> bool:
         return self.coordinator.season == SEASON_HEAT_COOL
@@ -213,16 +220,14 @@ class GTTCClimate(CoordinatorEntity, ClimateEntity):
             else:
                 _LOGGER.warning("Unknown preset mode: %s", preset_mode)
                 return
-        # Persist immediately so preset survives HA restart
-        await self.coordinator.async_save()
-        self.coordinator.async_set_updated_data(self.coordinator._build_state_dict())
+        await self.coordinator.async_apply()
 
     async def async_turn_on(self) -> None:
-        modes = self.hvac_modes
-        for preferred in (HVACMode.AUTO, HVACMode.HEAT_COOL, HVACMode.HEAT):
-            if preferred in modes:
-                await self.async_set_hvac_mode(preferred)
-                return
+        # Back on in the season it was in: picking a mode here would change it
+        await self.async_set_hvac_mode({
+            SEASON_COOLING: HVACMode.COOL,
+            SEASON_HEAT_COOL: HVACMode.HEAT_COOL,
+        }.get(self.coordinator.season, HVACMode.HEAT))
 
     async def async_turn_off(self) -> None:
         await self.async_set_hvac_mode(HVACMode.OFF)

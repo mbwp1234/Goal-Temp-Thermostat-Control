@@ -5,6 +5,7 @@ import pytest
 from datetime import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from custom_components.gttc.const import OVERRIDE_SOURCE_PHYSICAL
 from custom_components.gttc.coordinator import GTTCCoordinator
 from custom_components.gttc.models import DaySchedule, ScheduleEntry
 from custom_components.gttc.scheduler import Scheduler
@@ -88,9 +89,9 @@ class TestAsyncSetTemperatureIntegration:
 class TestCalculateThermostatTargetOverride:
     """Tests for offset skipping during a manual override."""
 
-    def test_override_skips_offset(self):
-        """During an active override the thermostat target must equal the
-        override temp exactly — no sensor-offset inflation."""
+    def test_a_hold_is_for_the_room_not_the_hallway(self):
+        """A hold set in GTTC is a goal for the watched zone, so the wall
+        gets the offset. Without it a 71 hold idled while the room fell to 69."""
         from custom_components.gttc.models import ManualOverride
         from datetime import datetime, timezone
 
@@ -111,8 +112,11 @@ class TestCalculateThermostatTargetOverride:
 
         result = coord._calculate_thermostat_target(70.0, active_zone)
 
-        # Should be exactly 70, not 70 + 1.3 = 71.3
-        assert result == 70.0
+        assert result == pytest.approx(71.3)
+
+        # Set on the wall itself, 70 means what the wall reads.
+        coord.manual_override.source = OVERRIDE_SOURCE_PHYSICAL
+        assert coord._calculate_thermostat_target(70.0, active_zone) == 70.0
 
     def test_no_override_applies_offset(self):
         """Without an override the offset correction should still be applied."""

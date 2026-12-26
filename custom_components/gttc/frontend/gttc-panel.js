@@ -86,7 +86,6 @@ class GttcPanel extends HTMLElement {
     this._hass = null;
     this._config = null;
     this._schedule = null;
-    this._status = null;
     this._selectedDay = null;
     this._editingEntry = null;
     this._activePreset = null;
@@ -155,7 +154,8 @@ class GttcPanel extends HTMLElement {
       if (this._schedule) this._render();
     }
     if (!this._schedule) {
-      if (!this._loading) this._loadData();
+      // hass changes several times a second; a failing load must not follow it
+      if (!this._loading && Date.now() - (this._loadFailedAt || 0) > 10000) this._loadData();
       return;
     }
     // HA hands us a new hass object on every state change in the house. Only
@@ -192,14 +192,18 @@ class GttcPanel extends HTMLElement {
 
   async _refreshLive() {
     if (!this._hass || this._loading) return;
+    // Nobody is looking: forget the signature so the first update after the
+    // page is shown again fetches
+    if (document.hidden) { this._liveSig = null; return; }
+    const seq = this._loadSeq;
     try {
-      const [schedule, status, diagData] = await Promise.all([
+      const [schedule, diagData] = await Promise.all([
         this._hass.callWS({ type: "gttc/get_schedule" }),
-        this._hass.callWS({ type: "gttc/get_status" }),
         this._hass.callWS({ type: "gttc/get_diagnostics" }).catch(() => this._diagData),
       ]);
+      // An edit's own load started meanwhile; this answer predates it
+      if (seq !== this._loadSeq) return;
       this._schedule = schedule;
-      this._status = status;
       this._diagData = diagData;
       this._activePreset = schedule.active_preset;
       this._lastFetchAt = Date.now();
@@ -251,62 +255,88 @@ class GttcPanel extends HTMLElement {
     this._config = panel.config || {};
   }
 
+  // What every action re-reads. History and runtime are not part of it: they
+  // do not change with an edit, and only the History tab draws them.
   async _loadData() {
     if (!this._hass) return;
+    const seq = this._loadSeq = (this._loadSeq || 0) + 1;
     this._loading = true;
     try {
-      const [schedule, status, diagData, runtimeData] = await Promise.all([
+      const [schedule, diagData] = await Promise.all([
         this._hass.callWS({ type: "gttc/get_schedule" }),
-        this._hass.callWS({ type: "gttc/get_status" }),
-        this._hass.callWS({ type: "gttc/get_diagnostics" }).catch(() => null),
-        this._hass.callWS({ type: "gttc/get_runtime_history", days: 400 }).catch(() => null),
+        this._hass.callWS({ type: "gttc/get_diagnostics" }).catch(() => this._diagData),
       ]);
+      if (seq !== this._loadSeq) return; // a newer load is on its way
       this._schedule = schedule;
-      this._status = status;
       this._diagData = diagData;
-      this._runtimeData = runtimeData;
       this._activePreset = schedule.active_preset;
       this._lastFetchAt = Date.now();
+      this._loadFailedAt = 0;
       this._liveSig = this._liveSignature(this._hass);
       if (!this._selectedDay) {
         const today = DAYS_ORDERED[new Date().getDay() === 0 ? 6 : new Date().getDay() - 1];
         this._selectedDay = today;
       }
       this._render();
-      // Load history async (non-blocking) — only on first load or explicit refresh
-      const entityId = diagData?.entity_ids?.active_zone_temp;
-      const climateId = diagData?.entity_ids?.climate;
-      if (entityId && !this._historyData) {
-        const start = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-        const end = encodeURIComponent(new Date().toISOString());
-        Promise.all([
-          this._hass.callApi("GET",
-            `history/period/${start}?end_time=${end}&filter_entity_id=${entityId}&minimal_response=true&no_attributes=true`
-          ),
-          climateId
-            ? this._hass.callApi("GET", `history/period/${start}?end_time=${end}&filter_entity_id=${climateId}`)
-            : Promise.resolve(null),
-        ]).then(([tempResult, hvacResult]) => {
-          this._historyData = tempResult?.[0] || [];
-          this._hvacHistory = hvacResult?.[0] || [];
-          this._render();
-        }).catch(() => {
-          this._historyData = [];
-          this._hvacHistory = [];
-        });
-      }
     } catch (err) {
+      if (seq !== this._loadSeq) return;
       console.error("GTTC: Failed to load data", err);
+      this._loadFailedAt = Date.now();
+      // One dropped call must not wipe a panel that is already drawn
+      if (this._schedule) {
+        this._showToast(`Not refreshed: ${err.message || err}`, "error");
+        return;
+      }
       this.shadowRoot.innerHTML = `
         <div style="padding:24px;color:var(--primary-text-color,#333)">
           <h2>Climate</h2>
           <p style="color:var(--error-color,#c00)">Failed to load data. Make sure GTTC is configured.</p>
-          <pre>${err.message || err}</pre>
+          <pre></pre>
         </div>`;
+      this.shadowRoot.querySelector("pre").textContent = String(err.message || err);
       this._houseBar();
     } finally {
-      this._loading = false;
+      if (seq === this._loadSeq) this._loading = false;
     }
+  }
+
+  // Everything the History tab draws, fetched when the tab is drawn and again
+  // once it is five minutes old. A part that fails keeps its last good data,
+  // sets _histErr, and is asked for again a minute later.
+  _ensureHistory(force) {
+    if (!this._hass || !this._diagData) return Promise.resolve();
+    if (this._histLoading) return this._histLoading;
+    if (!force && Date.now() < (this._histNextAt || 0)) return Promise.resolve();
+    this._histNextAt = Date.now() + 300000;
+    const ids = this._diagData.entity_ids || {};
+    const start = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const end = encodeURIComponent(new Date().toISOString());
+    const period = (id, extra) => this._hass.callApi("GET",
+      `history/period/${start}?end_time=${end}&filter_entity_id=${id}${extra}`).then(r => r?.[0] || []);
+    let failed = false;
+    const part = (promise, keep) => promise.then(keep, err => {
+      failed = true;
+      console.warn("GTTC: history part failed", err);
+    });
+    this._histLoading = Promise.all([
+      part(this._hass.callWS({ type: "gttc/get_runtime_history", days: 400 }), r => { this._runtimeData = r; }),
+      part(this._hass.callWS({ type: "gttc/get_action_log", limit: 200 }), r => { this._actionLog = r; }),
+      ids.active_zone_temp
+        ? part(period(ids.active_zone_temp, "&minimal_response=true&no_attributes=true"), r => { this._historyData = r; }) : null,
+      // Attributes stay on: the goal and hvac_action live in them
+      ids.climate ? part(period(ids.climate, ""), r => { this._hvacHistory = r; }) : null,
+    ]).then(() => {
+      this._histErr = failed;
+      if (failed) this._histNextAt = Date.now() + 60000;
+      this._histLoading = null;
+      if (this._activeMainTab === "history") this._repaint();
+    });
+    return this._histLoading;
+  }
+
+  _histEmpty(icon, none) {
+    const text = this._histLoading ? "Loading\u2026" : this._histErr ? "History would not load" : none;
+    return `<div class="hs-empty">${this._ic(icon)}<span>${text}</span></div>`;
   }
 
   _getEntriesForDay(day) {
@@ -524,9 +554,15 @@ class GttcPanel extends HTMLElement {
     return v == null ? "—" : `${v}°`;
   }
 
-  // A block whose goal plus the wall/zone offset lands past temp_min/temp_max
-  // is clamped at the wall, so the zone settles short of the goal. Only the
-  // active zone's offset is known, so only its blocks (or zoneless ones) warn.
+  // The wall may sit past temp_min/temp_max by the offset (they bound the goal,
+  // not the wall), so only the thermostat's own limits can stop a goal short.
+  _wallCap(wall) {
+    const { thermostat_min: lo, thermostat_max: hi } = this._diagData || {};
+    if (hi != null && wall > hi + 0.25) return hi;
+    if (lo != null && wall < lo - 0.25) return lo;
+    return null;
+  }
+
   _clampNote(entry) {
     const d = this._diagData;
     const s = this._schedule;
@@ -535,12 +571,12 @@ class GttcPanel extends HTMLElement {
     const goal = this._seasonTemp(entry);
     if (goal == null) return null;
     const wall = goal + d.zone_offset;
-    const cap = wall > s.temp_max ? s.temp_max : wall < s.temp_min ? s.temp_min : null;
-    if (cap == null || Math.abs(wall - cap) < 0.25) return null;
+    const cap = this._wallCap(wall);
+    if (cap == null) return null;
     const settles = Math.round((cap - d.zone_offset) * 10) / 10;
     return {
       goal, cap, settles,
-      text: `Wall capped at ${cap}° (${cap === s.temp_max ? "max" : "min"}); with the ${d.zone_offset > 0 ? "+" : ""}${d.zone_offset}° offset this zone settles near ${settles}°, not ${goal}°.`,
+      text: `Wall capped at ${cap}° (${wall > cap ? "max" : "min"}); with the ${d.zone_offset > 0 ? "+" : ""}${d.zone_offset}° offset this zone settles near ${settles}°, not ${goal}°.`,
     };
   }
 
@@ -841,8 +877,7 @@ class GttcPanel extends HTMLElement {
 
     // Command center refresh
     this._addClick("statusRefreshBtn", () => {
-      this._historyData = null;
-      this._hvacHistory = null;
+      this._ensureHistory(true);
       this._loadData();
     });
 
@@ -891,7 +926,6 @@ class GttcPanel extends HTMLElement {
       this._scrubSel = null;
       this._histView = b.dataset.hview;
       this._render();
-      if (this._histView === "week" && !this._actionLog) this._loadActionLog();
     }));
 
     // Day tabs
@@ -1496,7 +1530,6 @@ class GttcPanel extends HTMLElement {
       } else {
         await this._hass.callWS({ type: "gttc/deactivate_preset" });
       }
-      await new Promise(r => setTimeout(r, 500));
       await this._loadData();
       const label = presetName ? (this._schedule?.preset_labels?.[presetName] || presetName) : "Base fallback";
       this._showToast(`Schedule: ${label}`);
@@ -1510,7 +1543,6 @@ class GttcPanel extends HTMLElement {
   async _setScheduleMode(mode) {
     try {
       await this._hass.callWS({ type: "gttc/set_schedule_mode", mode });
-      await new Promise(r => setTimeout(r, 300));
       await this._loadData();
     } catch (err) {
       console.error("GTTC: Failed to set schedule mode", err);
@@ -1525,7 +1557,7 @@ class GttcPanel extends HTMLElement {
       await this._loadData();
     } catch (err) {
       console.error("GTTC: Failed to cancel override", err);
-      alert("Failed to cancel override: " + (err.message || err));
+      this._showToast(`Hold not cancelled: ${err.message || err}`, "error");
     }
   }
 
@@ -2364,15 +2396,6 @@ class GttcPanel extends HTMLElement {
 
 
 
-  async _loadActionLog() {
-    try {
-      this._actionLog = await this._hass.callWS({ type: "gttc/get_action_log", limit: 200 });
-    } catch (err) {
-      this._actionLog = { error: err.message || String(err) };
-    }
-    if (this._activeMainTab === "history") this._repaint();
-  }
-
   _reasonLabel(reason) {
     return ({
       schedule: "Schedule", manual_override: "Override", physical_override: "Thermostat hold",
@@ -2466,12 +2489,10 @@ class GttcPanel extends HTMLElement {
   _settingsClampWarning(key, label) {
     const off = this._diagData?.zone_offset;
     const v = this._cfg(key);
-    const max = this._cfg("temp_max");
-    const min = this._cfg("temp_min");
     if (off == null || v == null || isNaN(v)) return "";
     const wall = v + off;
-    const cap = wall > max ? max : wall < min ? min : null;
-    if (cap == null || Math.abs(wall - cap) < 0.25) return "";
+    const cap = this._wallCap(wall);
+    if (cap == null) return "";
     const settles = Math.round((cap - off) * 10) / 10;
     return `<div class="set-warn">⚠ ${label} ${v}° needs ${wall.toFixed(1)}° at the wall (offset ${off > 0 ? "+" : ""}${off}°),
       but the wall is capped at ${cap}°. ${this._diagData.active_zone_name || "The active zone"} will settle near ${settles}°.</div>`;
@@ -2779,7 +2800,6 @@ class GttcPanel extends HTMLElement {
     window.scrollTo(0, 0);
     if (tab === "settings") return this._loadSettingsData();
     this._render();
-    if (tab === "history") this._loadActionLog();
   }
 
   /* Opened from a room on the dashboard (#room=Kitchen): that room's line is
@@ -2934,10 +2954,8 @@ class GttcPanel extends HTMLElement {
       await this._hass.callService("climate", "set_temperature", p.hi != null
         ? { entity_id: id, target_temp_low: p.lo, target_temp_high: p.hi }
         : { entity_id: id, temperature: p.lo });
-      setTimeout(async () => {
-        await this._refreshLive();
-        if (this._goalPending === p) { this._goalPending = null; this._repaint(); }
-      }, 1500);
+      await this._refreshLive();
+      if (this._goalPending === p) { this._goalPending = null; this._repaint(); }
     } catch (err) {
       this._goalPending = null;
       this._showToast(`Not changed: ${err.message || err}`, "error");
@@ -3309,7 +3327,7 @@ class GttcPanel extends HTMLElement {
       this._render();
       try {
         await this._hass.callService("climate", "set_preset_mode", { entity_id: this._climateId(), preset_mode: mode });
-        setTimeout(() => this._refreshLive(), 1500);
+        await this._refreshLive();
       } catch (err) {
         this._planOpt = null;
         this._showToast(`Plan not changed: ${err.message || err}`, "error");
@@ -3342,7 +3360,7 @@ class GttcPanel extends HTMLElement {
     const inNow = d.current_temp, outNow = d.features?.outdoor_temp;
     const head = (range) => `<div class="io-hd"><b class="hs-h">Inside and out</b>${range ? `<span class="nw-chip">${range}</span>` : ""}</div>
       <div class="io-keys">${key("in", "Inside", inNow)}${key("out", "Outside", outNow)}</div>`;
-    if (inside.length < 2 && outside.length < 2) return `<section class="card hs-card">${head("")}<div class="nw-empty">${this._roomHistErr ? "History would not load" : "No history yet"}</div></section>`;
+    if (inside.length < 2 && outside.length < 2) return `<section class="card hs-card">${head("")}<div class="nw-empty">${this._histLoading || this._roomHistLoading ? "Loading\u2026" : this._histErr || this._roomHistErr ? "History would not load" : "No history yet"}</div></section>`;
     const all = [...inside, ...outside].map(p => p.v);
     const lo = Math.floor(Math.min(...all)) - 1, hi = Math.ceil(Math.max(...all)) + 1;
     const W = 340, H = 120;
@@ -3433,7 +3451,7 @@ class GttcPanel extends HTMLElement {
     const isRunning = plan === running;
     const mode = this._planMode(plan);
     const tgt = this._planTarget(plan);
-    const cur = d.current_entry || this._status?.current_entry;
+    const cur = d.current_entry;
     const canEach = !!plan || s.mode === "per_day";
     const custom = plan && s.presets?.[plan] && !s.presets[plan].is_builtin;
     const view = this._sxViewSeason();
@@ -3798,6 +3816,7 @@ class GttcPanel extends HTMLElement {
   }
 
   _renderHistoryTab() {
+    this._ensureHistory();
     const v = this._histView || "week";
     return `
       <div class="hs">
@@ -3860,7 +3879,7 @@ class GttcPanel extends HTMLElement {
     // A window pause parks the thermostat at an extreme: draw a gap, never "32°"
     const parked = e => e.reason === "window_open" || e.target_temp == null || e.target_temp < s.temp_min - 5 || e.target_temp > s.temp_max + 5;
     const temps = [...pts.map(p => p.v), ...steps.filter(e => !parked(e)).flatMap(e => [e.target_temp, e.target_high].filter(x => x != null))];
-    if (!pts.length && !steps.length) return `<div class="hs-empty">${this._ic("chart-line")}<span>No readings yet</span></div>`;
+    if (!pts.length && !steps.length) return this._histEmpty("chart-line", "No readings yet");
     let TMIN = Math.floor(Math.min(...temps) - 1), TMAX = Math.ceil(Math.max(...temps) + 1);
     if (TMAX - TMIN < 4) { TMIN -= 1; TMAX += 1; }
     const W = this._chartW(), H = 230, X0 = 30, X1 = W - 6, Y0 = 186, Y1 = 46;
@@ -3945,7 +3964,7 @@ class GttcPanel extends HTMLElement {
 
   _hist7(days, keys) {
     const ks = keys.slice(-8);
-    if (!ks.length) return `<div class="hs-empty">${this._ic("chart-bar")}<span>No days recorded yet</span></div>`;
+    if (!ks.length) return this._histEmpty("chart-bar", "No days recorded yet");
     const s = this._schedule;
     const W = this._chartW(), H = 244, BY = 198, BH = 104, step = W / ks.length, bw = Math.min(56, step * 0.62);
     const maxM = Math.max(240, ...ks.map(k => days[k].h + days[k].c));
@@ -3989,13 +4008,12 @@ class GttcPanel extends HTMLElement {
     this._yearStatsLoading = true;
     try {
       const start = new Date(); start.setDate(1); start.setHours(0, 0, 0, 0); start.setMonth(start.getMonth() - 11);
-      const [stats, rt] = await Promise.all([
+      const [stats] = await Promise.all([
         stat.length ? this._hass.callWS({ type: "recorder/statistics_during_period", start_time: start.toISOString(),
           statistic_ids: stat, period: "month", types: ["mean", "min", "max"] }).catch(() => ({})) : {},
-        this._hass.callWS({ type: "gttc/get_runtime_history", days: 400 }).catch(() => null),
+        this._ensureHistory(),
       ]);
       this._yearStats = stats || {};
-      if (rt) this._runtimeData = rt;
     } finally {
       this._yearStatsLoading = false;
       if (this._activeMainTab === "history") this._repaint();
@@ -4187,12 +4205,12 @@ class GttcPanel extends HTMLElement {
     const d = this._diagData || {};
     const col = t => `background:${tempColor(t, s.temp_min, s.temp_max)};color:${tempInk(t, s.temp_min, s.temp_max)}`;
     const off = d.zone_offset;
-    const capped = k => off != null && c(k) != null && (c(k) + off > c("temp_max") + 0.25 || c(k) + off < c("temp_min") - 0.25);
     // What the room can actually reach when the wall stops at its range
     const reach = k => {
-      if (!capped(k)) return "";
-      const hi = c(k) + off > c("temp_max");
-      const v = +(hi ? c("temp_max") - off : c("temp_min") - off).toFixed(1);
+      const cap = off != null && c(k) != null ? this._wallCap(c(k) + off) : null;
+      if (cap == null) return "";
+      const hi = c(k) + off > cap;
+      const v = +(cap - off).toFixed(1);
       return `<span class="st-cap">${this._ic(hi ? "format-vertical-align-top" : "format-vertical-align-bottom")}${hi ? "max" : "min"} ${v}°</span>`;
     };
     // The plan's own goals, across every day of the plan that runs
@@ -4240,7 +4258,7 @@ class GttcPanel extends HTMLElement {
             <div class="st-h">${this._ic("thermometer-lines")}<b>Range</b></div>
             <div class="st-pic"><span class="st-end" style="${col(c("temp_min"))}">${c("temp_min")}</span>
               <i class="st-grad"></i><span class="st-end" style="${col(c("temp_max"))}">${c("temp_max")}</span></div>
-            <span class="st-sub">Wall never goes past</span>
+            <span class="st-sub">Goals stay inside</span>
           </button>
           <button class="card st-card st-mini" data-set-open="hold">
             <div class="st-h">${this._ic("timer-outline")}<b>Changes</b></div>

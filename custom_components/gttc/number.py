@@ -10,8 +10,6 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import (
     CONF_NAME,
     DEFAULT_NAME,
-    DEFAULT_COOLING_COMFORT,
-    DEFAULT_COOLING_AWAY,
     DOMAIN,
 )
 from .coordinator import GTTCCoordinator
@@ -33,30 +31,61 @@ async def async_setup_entry(
     ])
 
 
-class AwayTempNumber(CoordinatorEntity, NumberEntity):
-    """Set the away/eco temperature."""
+class _GoalNumber(CoordinatorEntity, NumberEntity):
+    """A stored goal temperature, bounded by GTTC's configured range."""
 
     _attr_has_entity_name = True
-    _attr_icon = "mdi:home-export-outline"
     _attr_mode = NumberMode.BOX
+    _attr_native_step = 1.0
+    _field: str
+    _label: str
+    _key: str
 
     def __init__(self, coordinator, config_entry, name):
         super().__init__(coordinator)
-        self._attr_name = f"{name} Away Temperature"
-        self._attr_unique_id = f"{DOMAIN}_{config_entry.entry_id}_away_temp"
-        self._attr_native_min_value = coordinator.temp_min
-        self._attr_native_max_value = coordinator.temp_max
-        self._attr_native_step = 1.0
+        self._attr_name = f"{name} {self._label}"
+        self._attr_unique_id = f"{DOMAIN}_{config_entry.entry_id}_{self._key}"
+
+    @property
+    def native_min_value(self) -> float:
+        return self.coordinator.temp_min
+
+    @property
+    def native_max_value(self) -> float:
+        return self.coordinator.temp_max
 
     @property
     def native_value(self) -> float:
-        return self.coordinator.away_temp
+        return getattr(self.coordinator, self._field)
 
     async def async_set_native_value(self, value: float) -> None:
-        value = max(self._attr_native_min_value, min(self._attr_native_max_value, value))
-        self.coordinator.away_temp = value
-        await self.coordinator.async_save()
-        self.async_write_ha_state()
+        value = max(self.native_min_value, min(self.native_max_value, value))
+        setattr(self.coordinator, self._field, value)
+        await self.coordinator.async_apply()
+
+
+class AwayTempNumber(_GoalNumber):
+    """The heating setback used when nobody is home."""
+
+    _attr_icon = "mdi:home-export-outline"
+    _field = _key = "away_temp"
+    _label = "Away Temperature"
+
+
+class CoolingComfortNumber(_GoalNumber):
+    """The cooling goal when a schedule entry has none, or no entry applies."""
+
+    _attr_icon = "mdi:thermometer-high"
+    _field = _key = "cooling_comfort"
+    _label = "Cooling Comfort Temperature"
+
+
+class CoolingAwayTempNumber(_GoalNumber):
+    """The cooling goal when nobody is home: raised, not lowered as in winter."""
+
+    _attr_icon = "mdi:home-export-outline"
+    _field = _key = "cooling_away_temp"
+    _label = "Cooling Away Temperature"
 
 
 class OverrideDurationNumber(CoordinatorEntity, NumberEntity):
@@ -82,67 +111,6 @@ class OverrideDurationNumber(CoordinatorEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         value = max(15, min(480, value))
         self.coordinator.manual_override_minutes = int(value)
-        await self.coordinator.async_save()
-        self.async_write_ha_state()
-
-
-class CoolingComfortNumber(CoordinatorEntity, NumberEntity):
-    """Set the default comfort temperature used during cooling season.
-
-    Applied when a schedule entry has no explicit cooling_temp set, and as
-    the fallback when no schedule is active.  Equivalent to AwayTempNumber
-    but for summer comfort rather than winter away.
-    """
-
-    _attr_has_entity_name = True
-    _attr_icon = "mdi:thermometer-high"
-    _attr_mode = NumberMode.BOX
-
-    def __init__(self, coordinator, config_entry, name):
-        super().__init__(coordinator)
-        self._attr_name = f"{name} Cooling Comfort Temperature"
-        self._attr_unique_id = f"{DOMAIN}_{config_entry.entry_id}_cooling_comfort"
-        self._attr_native_min_value = coordinator.temp_min
-        self._attr_native_max_value = coordinator.temp_max
-        self._attr_native_step = 1.0
-
-    @property
-    def native_value(self) -> float:
-        return self.coordinator.cooling_comfort
-
-    async def async_set_native_value(self, value: float) -> None:
-        value = max(self._attr_native_min_value, min(self._attr_native_max_value, value))
-        self.coordinator.cooling_comfort = value
-        await self.coordinator.async_save()
-        self.async_write_ha_state()
-
-
-class CoolingAwayTempNumber(CoordinatorEntity, NumberEntity):
-    """Set the away temperature used during cooling season.
-
-    When nobody is home in summer, the thermostat setpoint is raised to this
-    value (rather than lowered as in winter).  Default 78°F keeps the house
-    from getting too hot without running the AC constantly while empty.
-    """
-
-    _attr_has_entity_name = True
-    _attr_icon = "mdi:home-export-outline"
-    _attr_mode = NumberMode.BOX
-
-    def __init__(self, coordinator, config_entry, name):
-        super().__init__(coordinator)
-        self._attr_name = f"{name} Cooling Away Temperature"
-        self._attr_unique_id = f"{DOMAIN}_{config_entry.entry_id}_cooling_away_temp"
-        self._attr_native_min_value = coordinator.temp_min
-        self._attr_native_max_value = coordinator.temp_max
-        self._attr_native_step = 1.0
-
-    @property
-    def native_value(self) -> float:
-        return self.coordinator.cooling_away_temp
-
-    async def async_set_native_value(self, value: float) -> None:
-        value = max(self._attr_native_min_value, min(self._attr_native_max_value, value))
-        self.coordinator.cooling_away_temp = value
+        # Applies to the next hold, so there is nothing to recalculate
         await self.coordinator.async_save()
         self.async_write_ha_state()

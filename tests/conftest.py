@@ -1,4 +1,5 @@
 """Mock Home Assistant modules for testing GTTC outside of HA."""
+import enum
 import sys
 from unittest.mock import MagicMock
 
@@ -12,6 +13,8 @@ sys.modules["homeassistant.components.http"] = ha.components.http
 sys.modules["homeassistant.components.select"] = ha.components.select
 sys.modules["homeassistant.const"] = ha.const
 sys.modules["homeassistant.core"] = ha.core
+sys.modules["homeassistant.exceptions"] = ha.exceptions
+ha.exceptions.ConfigEntryNotReady = type("ConfigEntryNotReady", (Exception,), {})
 sys.modules["homeassistant.helpers"] = ha.helpers
 sys.modules["homeassistant.helpers.event"] = ha.helpers.event
 sys.modules["homeassistant.helpers.storage"] = ha.helpers.storage
@@ -21,8 +24,27 @@ sys.modules["homeassistant.helpers.config_validation"] = ha.helpers.config_valid
 sys.modules["homeassistant.config_entries"] = ha.config_entries
 
 # Provide the classes/values that GTTC imports at module level
-ha.components.climate.HVACAction = MagicMock()
-ha.components.climate.HVACMode = MagicMock()
+
+
+class _HVACMode(str, enum.Enum):
+    OFF = "off"
+    HEAT = "heat"
+    COOL = "cool"
+    HEAT_COOL = "heat_cool"
+    AUTO = "auto"
+
+
+class _HVACAction(str, enum.Enum):
+    OFF = "off"
+    IDLE = "idle"
+    HEATING = "heating"
+    COOLING = "cooling"
+    PREHEATING = "preheating"
+    FAN = "fan"
+
+
+ha.components.climate.HVACMode = _HVACMode
+ha.components.climate.HVACAction = _HVACAction
 ha.components.climate.ClimateEntity = MagicMock
 ha.components.climate.ClimateEntityFeature = MagicMock()
 ha.const.ATTR_TEMPERATURE = "temperature"
