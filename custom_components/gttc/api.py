@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
+import functools
 import logging
-from typing import Any
+import math
+import re
+from datetime import datetime, timezone
 
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN, PRESETS
-from .coordinator import MAX_TEMP_OFFSET
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,18 +29,75 @@ def _get_undo_key(coordinator) -> str:
     return coordinator.config_entry.entry_id
 
 
-def _push_undo(coordinator) -> None:
-    """Snapshot the current scheduler state onto the undo stack."""
+def _snapshot(coordinator) -> dict:
+    """The schedule as it is now, for undo. Take it before changing anything."""
+    return copy.deepcopy(coordinator.scheduler.save())
+
+
+def _push_undo(coordinator, snapshot: dict) -> None:
+    """Record a change that went through. A refused edit leaves nothing to undo."""
     key = _get_undo_key(coordinator)
-    if key not in _UNDO_STACKS:
-        _UNDO_STACKS[key] = []
-    snapshot = coordinator.scheduler.save()
-    # Deep copy to avoid reference issues
-    _UNDO_STACKS[key].append(copy.deepcopy(snapshot))
-    if len(_UNDO_STACKS[key]) > _MAX_UNDO:
-        _UNDO_STACKS[key].pop(0)
-    # Clear redo stack on new action
+    stack = _UNDO_STACKS.setdefault(key, [])
+    stack.append(snapshot)
+    del stack[:-_MAX_UNDO]
     _REDO_STACKS[key] = []
+
+
+def clear_undo(entry_id: str) -> None:
+    """Forget the undo history of an unloaded instance."""
+    _UNDO_STACKS.pop(entry_id, None)
+    _REDO_STACKS.pop(entry_id, None)
+
+
+async def _commit(coordinator, snapshot: dict) -> None:
+    """Finish a schedule edit: one undo step, saved, and acted on shortly."""
+    _push_undo(coordinator, snapshot)
+    await coordinator.async_schedule_changed()
+
+
+async def _restore(coordinator, state: dict) -> None:
+    """Put a schedule snapshot back. The on/off switch is not part of an edit."""
+    enabled = coordinator.schedule_enabled
+    coordinator.scheduler.load(state)
+    coordinator.scheduler.enabled = enabled
+    await coordinator.async_schedule_changed()
+
+
+def _with_coordinator(handler):
+    """Hand the GTTC instance to a WebSocket handler, or answer not_found."""
+
+    @functools.wraps(handler)
+    async def wrapper(hass, connection, msg):
+        coordinator = _get_coordinator(hass, msg.get("entry_id"))
+        if coordinator is None:
+            connection.send_error(msg["id"], "not_found", "No GTTC instance found")
+            return
+        await handler(hass, connection, msg, coordinator)
+
+    return wrapper
+
+
+def _clock(value) -> str:
+    """Validate a time of day and return it as HH:MM.
+
+    Entries are compared and sorted as text, so "7:00" would sort after
+    "18:00" and never be found again by its own start time.
+    """
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})(?::\d{2})?", str(value).strip())
+    if not match or int(match[1]) > 23 or int(match[2]) > 59:
+        raise vol.Invalid(f"'{value}' is not a time (HH:MM)")
+    return f"{int(match[1]):02d}:{match[2]}"
+
+
+def _temp(value) -> float:
+    """A finite number: NaN gets through a plain float() and poisons the goal."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as err:
+        raise vol.Invalid(f"'{value}' is not a temperature") from err
+    if not math.isfinite(number):
+        raise vol.Invalid("temperature must be a finite number")
+    return number
 
 
 def async_register_api(hass: HomeAssistant) -> None:
@@ -99,15 +159,11 @@ def _get_coordinator(hass: HomeAssistant, entry_id: str | None = None):
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_get_schedule(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Return the full schedule configuration."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     scheduler = coordinator.scheduler
     schedule = scheduler.schedule
 
@@ -167,11 +223,11 @@ async def ws_get_schedule(
     {
         vol.Required("type"): "gttc/update_entry",
         vol.Required("day"): str,
-        vol.Required("time_start"): str,
-        vol.Required("time_end"): str,
-        vol.Required("target_temp"): vol.Coerce(float),
-        vol.Optional("cooling_temp"): vol.Coerce(float),
-        vol.Optional("away_temp"): vol.Coerce(float),
+        vol.Required("time_start"): _clock,
+        vol.Required("time_end"): _clock,
+        vol.Required("target_temp"): _temp,
+        vol.Optional("cooling_temp"): _temp,
+        vol.Optional("away_temp"): _temp,
         vol.Optional("zone_id"): str,
         vol.Optional("old_time_start"): str,
         vol.Optional("old_time_end"): str,
@@ -180,17 +236,12 @@ async def ws_get_schedule(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_update_entry(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Add or update a schedule entry."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
-    _push_undo(coordinator)
-
+    before = _snapshot(coordinator)
     scheduler = coordinator.scheduler
     preset_name = msg.get("preset") or scheduler.schedule.active_preset
     day = msg["day"]
@@ -232,7 +283,7 @@ async def ws_update_entry(
     # Sort by start time
     entries_list.sort(key=lambda e: e.time_start)
 
-    await coordinator.async_save()
+    await _commit(coordinator, before)
     connection.send_result(msg["id"], {"success": True, "conflicts": conflicts})
 
 
@@ -242,24 +293,19 @@ async def ws_update_entry(
     {
         vol.Required("type"): "gttc/delete_entry",
         vol.Required("day"): str,
-        vol.Required("time_start"): str,
-        vol.Required("time_end"): str,
+        vol.Required("time_start"): _clock,
+        vol.Required("time_end"): _clock,
         vol.Optional("preset"): str,
         vol.Optional("entry_id"): str,
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_delete_entry(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Delete a schedule entry."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
-    _push_undo(coordinator)
-
+    before = _snapshot(coordinator)
     scheduler = coordinator.scheduler
     preset_name = msg.get("preset") or scheduler.schedule.active_preset
     day = msg["day"]
@@ -280,7 +326,7 @@ async def ws_delete_entry(
         connection.send_error(msg["id"], "not_found", "Entry not found")
         return
 
-    await coordinator.async_save()
+    await _commit(coordinator, before)
     connection.send_result(msg["id"], {"success": True})
 
 
@@ -292,11 +338,11 @@ async def ws_delete_entry(
 
 _ENTRY_SCHEMA = vol.Schema(
     {
-        vol.Required("time_start"): str,
-        vol.Required("time_end"): str,
-        vol.Required("target_temp"): vol.Coerce(float),
-        vol.Optional("cooling_temp"): vol.Any(None, vol.Coerce(float)),
-        vol.Optional("away_temp"): vol.Any(None, vol.Coerce(float)),
+        vol.Required("time_start"): _clock,
+        vol.Required("time_end"): _clock,
+        vol.Required("target_temp"): _temp,
+        vol.Optional("cooling_temp"): vol.Any(None, _temp),
+        vol.Optional("away_temp"): vol.Any(None, _temp),
         vol.Optional("zone_id"): vol.Any(None, str),
     }
 )
@@ -346,30 +392,20 @@ def _replace_day_entries(scheduler, preset_name, days, entries):
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_set_day_entries(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Replace the whole entry list of one or more days, as one undo step."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     scheduler = coordinator.scheduler
     preset_name = msg.get("preset") or scheduler.schedule.active_preset
-    snapshot = copy.deepcopy(scheduler.save())
+    before = _snapshot(coordinator)
     bad = _replace_day_entries(scheduler, preset_name, msg["days"], msg["entries"])
     if bad is not None:
         connection.send_error(msg["id"], "invalid_day", f"Cannot find schedule for day '{bad}'")
         return
 
-    key = _get_undo_key(coordinator)
-    _UNDO_STACKS.setdefault(key, []).append(snapshot)
-    if len(_UNDO_STACKS[key]) > _MAX_UNDO:
-        _UNDO_STACKS[key].pop(0)
-    _REDO_STACKS[key] = []
-
-    await coordinator.async_save()
+    await _commit(coordinator, before)
     connection.send_result(msg["id"], {"success": True})
 
 
@@ -382,15 +418,11 @@ async def ws_set_day_entries(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_get_status(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Return current GTTC status."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     active_zone = coordinator.zone_manager.active_zone
     current_entry = coordinator.scheduler.get_current_entry()
 
@@ -431,52 +463,42 @@ async def ws_get_status(
     {
         vol.Required("type"): "gttc/bulk_add_entry",
         vol.Required("days"): [str],
-        vol.Required("time_start"): str,
-        vol.Required("time_end"): str,
-        vol.Required("target_temp"): vol.Coerce(float),
-        vol.Optional("cooling_temp"): vol.Coerce(float),
+        vol.Required("time_start"): _clock,
+        vol.Required("time_end"): _clock,
+        vol.Required("target_temp"): _temp,
+        vol.Optional("cooling_temp"): _temp,
+        vol.Optional("away_temp"): _temp,
         vol.Optional("zone_id"): str,
         vol.Optional("preset"): str,
         vol.Optional("entry_id"): str,
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_bulk_add_entry(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Add a schedule entry to multiple days at once."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
-    _push_undo(coordinator)
+    before = _snapshot(coordinator)
     scheduler = coordinator.scheduler
     preset_name = msg.get("preset") or scheduler.schedule.active_preset
 
     from .models import ScheduleEntry
 
-    added_days = []
-    failed_days = []
-
-    for day in msg["days"]:
-        new_entry = ScheduleEntry(
-            time_start=msg["time_start"],
-            time_end=msg["time_end"],
-            target_temp=msg["target_temp"],
-            cooling_temp=msg.get("cooling_temp"),
-            zone_id=msg.get("zone_id"),
-        )
-        entries_list = _get_entries_list(scheduler, preset_name, day)
-        if entries_list is None:
-            failed_days.append(day)
-            continue
-        entries_list.append(new_entry)
-        entries_list.sort(key=lambda e: e.time_start)
-        added_days.append(day)
-
-    await coordinator.async_save()
-    connection.send_result(msg["id"], {"success": True, "added_days": added_days, "failed_days": failed_days})
+    entry = ScheduleEntry(
+        time_start=msg["time_start"],
+        time_end=msg["time_end"],
+        target_temp=msg["target_temp"],
+        cooling_temp=msg.get("cooling_temp"),
+        away_temp=msg.get("away_temp"),
+        zone_id=msg.get("zone_id"),
+    )
+    added, failed = _add_to_days(scheduler, preset_name, msg["days"], entry)
+    if added:
+        await _commit(coordinator, before)
+    connection.send_result(
+        msg["id"], {"success": bool(added), "added_days": added, "failed_days": failed}
+    )
 
 
 # ── Copy entry to other days ────────────────────────────────────────────────
@@ -485,24 +507,20 @@ async def ws_bulk_add_entry(
     {
         vol.Required("type"): "gttc/copy_entry_to_days",
         vol.Required("source_day"): str,
-        vol.Required("time_start"): str,
-        vol.Required("time_end"): str,
+        vol.Required("time_start"): _clock,
+        vol.Required("time_end"): _clock,
         vol.Required("target_days"): [str],
         vol.Optional("preset"): str,
         vol.Optional("entry_id"): str,
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_copy_entry_to_days(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Copy a schedule entry from one day to other days."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
-    _push_undo(coordinator)
+    before = _snapshot(coordinator)
     scheduler = coordinator.scheduler
     preset_name = msg.get("preset") or scheduler.schedule.active_preset
 
@@ -522,25 +540,10 @@ async def ws_copy_entry_to_days(
         connection.send_error(msg["id"], "not_found", "Source entry not found")
         return
 
-    from .models import ScheduleEntry
-
-    copied_days = []
-    for day in msg["target_days"]:
-        target_list = _get_entries_list(scheduler, preset_name, day)
-        if target_list is None:
-            continue
-        new_entry = ScheduleEntry(
-            time_start=source_entry.time_start,
-            time_end=source_entry.time_end,
-            target_temp=source_entry.target_temp,
-            zone_id=source_entry.zone_id,
-        )
-        target_list.append(new_entry)
-        target_list.sort(key=lambda e: e.time_start)
-        copied_days.append(day)
-
-    await coordinator.async_save()
-    connection.send_result(msg["id"], {"success": True, "copied_days": copied_days})
+    copied, _ = _add_to_days(scheduler, preset_name, msg["target_days"], source_entry)
+    if copied:
+        await _commit(coordinator, before)
+    connection.send_result(msg["id"], {"success": bool(copied), "copied_days": copied})
 
 
 # ── Cancel override via WebSocket ───────────────────────────────────────────
@@ -552,15 +555,11 @@ async def ws_copy_entry_to_days(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_cancel_override(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Cancel the active manual override."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     await coordinator.async_cancel_override()
     connection.send_result(msg["id"], {"success": True})
 
@@ -574,17 +573,14 @@ async def ws_cancel_override(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_deactivate_preset(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Deactivate the current preset and return to custom schedule."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
+    before = _snapshot(coordinator)
     coordinator.scheduler.deactivate_preset()
-    await coordinator.async_save()
+    await _commit(coordinator, before)
     connection.send_result(msg["id"], {"success": True})
 
 
@@ -593,22 +589,19 @@ async def ws_deactivate_preset(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "gttc/set_schedule_mode",
-        vol.Required("mode"): str,
+        vol.Required("mode"): vol.In(["weekday_weekend", "per_day"]),
         vol.Optional("entry_id"): str,
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_set_schedule_mode(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Switch schedule mode between weekday_weekend and per_day."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
+    before = _snapshot(coordinator)
     coordinator.scheduler.set_schedule_mode(msg["mode"])
-    await coordinator.async_save()
+    await _commit(coordinator, before)
     connection.send_result(msg["id"], {"success": True})
 
 
@@ -624,22 +617,19 @@ async def ws_set_schedule_mode(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_copy_day(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Copy all entries from one day to other days."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
-    _push_undo(coordinator)
+    before = _snapshot(coordinator)
     preset_name = msg.get("preset") or coordinator.scheduler.schedule.active_preset
     copied = coordinator.scheduler.copy_day_schedule(
         msg["source_day"], msg["target_days"], preset_name
     )
-    await coordinator.async_save()
-    connection.send_result(msg["id"], {"success": True, "copied_days": copied})
+    if copied:
+        await _commit(coordinator, before)
+    connection.send_result(msg["id"], {"success": bool(copied), "copied_days": copied})
 
 
 # ── Custom preset management ───────────────────────────────────────────────
@@ -652,26 +642,23 @@ async def ws_copy_day(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_create_custom_preset(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Create a new custom preset."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     label = msg["label"].strip()
     if not label:
         connection.send_error(msg["id"], "invalid", "Preset label cannot be empty")
         return
 
     name = label.lower().replace(" ", "_")
+    before = _snapshot(coordinator)
     if not coordinator.scheduler.add_custom_preset(name, label):
         connection.send_error(msg["id"], "exists", f"Preset '{label}' already exists")
         return
 
-    await coordinator.async_save()
+    await _commit(coordinator, before)
     connection.send_result(msg["id"], {"success": True, "preset_name": name})
 
 
@@ -683,20 +670,17 @@ async def ws_create_custom_preset(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_delete_custom_preset(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Delete a custom (non-builtin) preset."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
+    before = _snapshot(coordinator)
     if not coordinator.scheduler.remove_custom_preset(msg["preset_name"]):
         connection.send_error(msg["id"], "cannot_delete", "Cannot delete this preset (builtin or not found)")
         return
 
-    await coordinator.async_save()
+    await _commit(coordinator, before)
     connection.send_result(msg["id"], {"success": True})
 
 
@@ -709,20 +693,22 @@ async def ws_delete_custom_preset(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_rename_custom_preset(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Rename a custom preset's label."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
+    label = msg["new_label"].strip()
+    if not label:
+        connection.send_error(msg["id"], "invalid", "Preset label cannot be empty")
         return
 
-    if not coordinator.scheduler.rename_custom_preset(msg["preset_name"], msg["new_label"]):
+    before = _snapshot(coordinator)
+    if not coordinator.scheduler.rename_custom_preset(msg["preset_name"], label):
         connection.send_error(msg["id"], "cannot_rename", "Cannot rename this preset (builtin or not found)")
         return
 
-    await coordinator.async_save()
+    await _commit(coordinator, before)
     connection.send_result(msg["id"], {"success": True})
 
 
@@ -735,15 +721,11 @@ async def ws_rename_custom_preset(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_export_schedule(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Export the full schedule as JSON."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     data = coordinator.scheduler.export_schedule()
     connection.send_result(msg["id"], {"success": True, "data": data})
 
@@ -756,22 +738,19 @@ async def ws_export_schedule(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_import_schedule(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Import a schedule from JSON data."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
-    _push_undo(coordinator)
-
+    before = _snapshot(coordinator)
     if not coordinator.scheduler.import_schedule(msg["data"]):
         connection.send_error(msg["id"], "import_failed", "Failed to import schedule data")
         return
 
-    await coordinator.async_save()
+    # The file may carry the schedule switch; the two copies must agree
+    coordinator.schedule_enabled = coordinator.scheduler.enabled
+    await _commit(coordinator, before)
     connection.send_result(msg["id"], {"success": True})
 
 
@@ -784,30 +763,19 @@ async def ws_import_schedule(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_undo_schedule(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Undo the last schedule change."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     key = _get_undo_key(coordinator)
     undo_stack = _UNDO_STACKS.get(key, [])
     if not undo_stack:
         connection.send_error(msg["id"], "nothing_to_undo", "No actions to undo")
         return
 
-    # Save current state to redo stack
-    if key not in _REDO_STACKS:
-        _REDO_STACKS[key] = []
-    _REDO_STACKS[key].append(copy.deepcopy(coordinator.scheduler.save()))
-
-    # Restore previous state
-    previous = undo_stack.pop()
-    coordinator.scheduler.load(previous)
-    await coordinator.async_save()
+    _REDO_STACKS.setdefault(key, []).append(_snapshot(coordinator))
+    await _restore(coordinator, undo_stack.pop())
     connection.send_result(msg["id"], {"success": True})
 
 
@@ -818,30 +786,19 @@ async def ws_undo_schedule(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_redo_schedule(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Redo a previously undone schedule change."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     key = _get_undo_key(coordinator)
     redo_stack = _REDO_STACKS.get(key, [])
     if not redo_stack:
         connection.send_error(msg["id"], "nothing_to_redo", "No actions to redo")
         return
 
-    # Save current state to undo stack
-    if key not in _UNDO_STACKS:
-        _UNDO_STACKS[key] = []
-    _UNDO_STACKS[key].append(copy.deepcopy(coordinator.scheduler.save()))
-
-    # Restore next state
-    next_state = redo_stack.pop()
-    coordinator.scheduler.load(next_state)
-    await coordinator.async_save()
+    _UNDO_STACKS.setdefault(key, []).append(_snapshot(coordinator))
+    await _restore(coordinator, redo_stack.pop())
     connection.send_result(msg["id"], {"success": True})
 
 
@@ -854,15 +811,11 @@ async def ws_redo_schedule(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_get_diagnostics(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Return comprehensive GTTC diagnostics for the status panel."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     # Look up entity IDs via entity registry
     from homeassistant.helpers import entity_registry as er
     ent_reg = er.async_get(hass)
@@ -913,18 +866,9 @@ async def ws_get_diagnostics(
     override_active = override is not None and not override.is_expired
     current_entry = coordinator.scheduler.get_current_entry()
 
-    # Wall-unit reading minus active-zone reading: what _calculate_thermostat_target
-    # adds to a goal before clamping to temp_min/temp_max. The panel uses it to
-    # warn where a schedule block can never be reached.
-    active_zone = coordinator.zone_manager.active_zone
-    zone_offset = None
-    if thermostat_temp is not None and active_zone and active_zone.current_temp is not None:
-        try:
-            zone_offset = round(
-                max(-MAX_TEMP_OFFSET, min(MAX_TEMP_OFFSET, float(thermostat_temp) - active_zone.current_temp)), 1
-            )
-        except (TypeError, ValueError):
-            zone_offset = None
+    # The offset the control is steering by (smoothed, capped), not this
+    # moment's raw difference, so the panel explains the setpoint it shows.
+    zone_offset = coordinator.applied_zone_offset()
 
     result = {
         "current_temp": coordinator.current_temp,
@@ -969,7 +913,7 @@ async def ws_get_diagnostics(
         },
         "cooling_comfort": coordinator.cooling_comfort,
         "cooling_away_temp": coordinator.cooling_away_temp,
-        "zone_offset": zone_offset,
+        "zone_offset": round(zone_offset, 1) if zone_offset is not None else None,
         "active_zone_id": coordinator.zone_manager.active_zone_id,
         "active_zone_name": coordinator.zone_manager.active_zone.name if coordinator.zone_manager.active_zone else None,
         "zones": zones,
@@ -981,6 +925,8 @@ async def ws_get_diagnostics(
         "thermostat_entity": coordinator.thermostat_entity,
         "thermostat_temp": thermostat_temp,
         "thermostat_setpoint": thermostat_setpoint,
+        "thermostat_min": thermostat_state.attributes.get("min_temp") if thermostat_state else None,
+        "thermostat_max": thermostat_state.attributes.get("max_temp") if thermostat_state else None,
         "thermostat_action": thermostat_action,
         "config": {
             "temp_min": coordinator.temp_min,
@@ -1015,19 +961,15 @@ async def ws_get_diagnostics(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_add_window_sensor(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Add a binary sensor entity to the window sensor list."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     entity_id = msg["entity_id"]
     if entity_id not in coordinator.window_sensors:
         coordinator.window_sensors.append(entity_id)
-        await coordinator.async_save()
+        await coordinator.async_apply()
     connection.send_result(
         msg["id"],
         {"success": True, "window_sensors": list(coordinator.window_sensors)},
@@ -1042,21 +984,15 @@ async def ws_add_window_sensor(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_remove_window_sensor(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Remove a binary sensor entity from the window sensor list."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     entity_id = msg["entity_id"]
-    try:
+    if entity_id in coordinator.window_sensors:
         coordinator.window_sensors.remove(entity_id)
-        await coordinator.async_save()
-    except ValueError:
-        pass  # Already not in the list
+        await coordinator.async_apply()
     connection.send_result(
         msg["id"],
         {"success": True, "window_sensors": list(coordinator.window_sensors)},
@@ -1070,15 +1006,11 @@ async def ws_remove_window_sensor(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_list_window_sensors(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Return window sensors and their current open/closed state."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     sensors = []
     for entity_id in coordinator.window_sensors:
         state = hass.states.get(entity_id)
@@ -1111,15 +1043,11 @@ async def ws_list_window_sensors(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_set_season(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Immediately switch the season and update the real thermostat's HVAC mode."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     await coordinator.async_set_season(msg["season"])
     connection.send_result(msg["id"], {"success": True, "season": coordinator.season})
 
@@ -1133,15 +1061,11 @@ async def ws_set_season(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_get_config(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Return the full live coordinator configuration."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     connection.send_result(
         msg["id"],
         {
@@ -1163,6 +1087,7 @@ async def ws_get_config(
             "suggest_season_switch": coordinator.suggest_season_switch,
             "season_conditions_hours": coordinator.season_conditions_hours,
             "rooms": coordinator.rooms,
+            "notify_service": coordinator.notify_service,
         },
     )
 
@@ -1171,22 +1096,25 @@ async def ws_get_config(
     {
         vol.Required("type"): "gttc/set_config",
         vol.Optional("entry_id"): str,
-        vol.Optional("temp_min"): vol.Coerce(float),
-        vol.Optional("temp_max"): vol.Coerce(float),
-        vol.Optional("away_temp"): vol.Coerce(float),
+        vol.Optional("temp_min"): _temp,
+        vol.Optional("temp_max"): _temp,
+        vol.Optional("away_temp"): _temp,
         vol.Optional("manual_override_minutes"): vol.All(
             vol.Coerce(int), vol.Range(min=15, max=480)
         ),
         vol.Optional("outdoor_temp_sensor"): str,
-        vol.Optional("cooling_comfort"): vol.Coerce(float),
-        vol.Optional("cooling_away_temp"): vol.Coerce(float),
+        vol.Optional("cooling_comfort"): _temp,
+        vol.Optional("cooling_away_temp"): _temp,
         vol.Optional("seasonal_recommend_hours"): vol.All(
-            vol.Coerce(float), vol.Range(min=1, max=48)
+            _temp, vol.Range(min=1, max=48)
         ),
         vol.Optional("auto_season_switch"): bool,
-        vol.Optional("cool_lockout_temp"): vol.All(vol.Coerce(float), vol.Range(min=30, max=70)),
-        vol.Optional("heat_cool_settle_days"): vol.All(vol.Coerce(float), vol.Range(min=1, max=30)),
-        vol.Optional("heat_cool_min_gap"): vol.All(vol.Coerce(float), vol.Range(min=0, max=10)),
+        vol.Optional("cool_lockout_temp"): vol.All(_temp, vol.Range(min=30, max=70)),
+        vol.Optional("heat_cool_settle_days"): vol.All(_temp, vol.Range(min=1, max=30)),
+        vol.Optional("heat_cool_min_gap"): vol.All(_temp, vol.Range(min=0, max=10)),
+        vol.Optional("notify_service"): vol.All(
+            str, vol.Match(r"^(notify\.)?[a-z0-9_]*$")
+        ),
         vol.Optional("rooms"): vol.All([
             vol.Schema({
                 vol.Required("name"): vol.All(str, vol.Length(min=1, max=40)),
@@ -1199,15 +1127,11 @@ async def ws_get_config(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_set_config(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Update one or more coordinator configuration values."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     skip = {"type", "id", "entry_id"}
     updates = {k: v for k, v in msg.items() if k not in skip}
 
@@ -1220,12 +1144,11 @@ async def ws_set_config(
         )
         return
 
-    if "away_temp" in updates:
-        away = float(updates["away_temp"])
-        if not temp_min <= away <= temp_max:
+    for key in ("away_temp", "cooling_comfort", "cooling_away_temp"):
+        if key in updates and not temp_min <= updates[key] <= temp_max:
             connection.send_error(
                 msg["id"], "validation_error",
-                f"away_temp ({away}) must be within temp range ({temp_min}–{temp_max})",
+                f"{key} ({updates[key]}) must be within temp range ({temp_min}–{temp_max})",
             )
             return
 
@@ -1234,12 +1157,12 @@ async def ws_set_config(
     # Persist applicable keys to config_entry.data
     config_keys = {
         "temp_min", "temp_max", "away_temp", "manual_override_minutes",
-        "outdoor_temp_sensor", "rooms",
+        "outdoor_temp_sensor", "rooms", "notify_service",
     }
     entry_updates = {k: v for k, v in updates.items() if k in config_keys}
     if entry_updates:
-        new_data = {**coordinator.config_entry.data, **entry_updates}
-        hass.config_entries.async_update_entry(coordinator.config_entry, data=new_data)
+        # Already live in the coordinator, so nothing needs rebuilding
+        coordinator.store_entry_data(entry_updates, reload=False)
 
     connection.send_result(msg["id"], {"success": True})
 
@@ -1254,15 +1177,11 @@ async def ws_set_config(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_list_zones(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Return all zones with full details, optionally including HA area discovery."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     active_id = coordinator.zone_manager.active_zone_id
     zones = []
     for zone in coordinator.zone_manager.zones.values():
@@ -1304,21 +1223,17 @@ async def ws_list_zones(
         vol.Optional("occupancy_sensor_entities"): [str],
         vol.Optional("area_id"): vol.Any(str, None),
         vol.Optional("floor_id"): vol.Any(str, None),
-        vol.Optional("away_temp"): vol.Any(vol.Coerce(float), None),
+        vol.Optional("away_temp"): vol.Any(_temp, None),
         vol.Optional("occupancy_override"): bool,
         vol.Optional("set_active"): bool,
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_save_zone(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Create or update a zone (upsert by zone_id)."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     name = msg["name"].strip()
     if not name:
         connection.send_error(msg["id"], "invalid", "Zone name cannot be empty")
@@ -1338,13 +1253,21 @@ async def ws_save_zone(
         away_temp=msg.get("away_temp"),
         occupancy_override=msg.get("occupancy_override", True),
     )
+    old = coordinator.zone_manager.get_zone(zone_id)
     coordinator.zone_manager.add_zone(zone)
     if msg.get("set_active"):
         coordinator.zone_manager.set_active_zone(zone_id)
 
-    await coordinator.async_save()
-    new_data = {**coordinator.config_entry.data, "zones": coordinator.zone_manager.save_zones()}
-    hass.config_entries.async_update_entry(coordinator.config_entry, data=new_data)
+    # Each zone has its own sensor entity, named after it: only a new or
+    # renamed zone needs the integration rebuilt.
+    rebuild = old is None or old.name != name
+    if rebuild:
+        await coordinator.async_save()
+    else:
+        await coordinator.async_apply()
+    coordinator.store_entry_data(
+        {"zones": coordinator.zone_manager.save_zones()}, reload=rebuild
+    )
 
     connection.send_result(msg["id"], {"success": True, "zone_id": zone_id})
 
@@ -1357,22 +1280,20 @@ async def ws_save_zone(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_delete_zone(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Delete a zone by ID."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     if not coordinator.zone_manager.remove_zone(msg["zone_id"]):
         connection.send_error(msg["id"], "not_found", f"Zone '{msg['zone_id']}' not found")
         return
 
+    coordinator.forget_zone(msg["zone_id"])
     await coordinator.async_save()
-    new_data = {**coordinator.config_entry.data, "zones": coordinator.zone_manager.save_zones()}
-    hass.config_entries.async_update_entry(coordinator.config_entry, data=new_data)
+    coordinator.store_entry_data(
+        {"zones": coordinator.zone_manager.save_zones()}, reload=True
+    )
 
     connection.send_result(msg["id"], {"success": True})
 
@@ -1385,20 +1306,16 @@ async def ws_delete_zone(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_set_active_zone(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Set the active zone for temperature control."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
-
     if not coordinator.zone_manager.set_active_zone(msg["zone_id"]):
         connection.send_error(msg["id"], "not_found", f"Zone '{msg['zone_id']}' not found")
         return
 
-    await coordinator.async_save()
+    await coordinator.async_apply()
     connection.send_result(msg["id"], {"success": True})
 
 
@@ -1410,25 +1327,21 @@ def _detect_conflicts(entries_list, new_entry, old_start=None, old_end=None):
     Returns a list of conflict descriptions (empty if no conflicts).
     Skips the entry being edited (identified by old_start/old_end).
     """
-    conflicts = []
-    new_start_min = _time_to_min(new_entry.time_start)
-    new_end_min = _time_to_min(new_entry.time_end)
-    # Handle overnight
-    if new_end_min <= new_start_min:
-        new_end_min += 1440
+    def spans(entry):
+        start, end = _time_to_min(entry.time_start), _time_to_min(entry.time_end)
+        # An overnight block covers the end of the day and the start of it
+        return [(start, end)] if end > start else [(start, 1440), (0, end)]
 
+    conflicts = []
     for entry in entries_list:
         # Skip the entry being edited
         if old_start and old_end and entry.time_start == old_start and entry.time_end == old_end:
             continue
-
-        e_start = _time_to_min(entry.time_start)
-        e_end = _time_to_min(entry.time_end)
-        if e_end <= e_start:
-            e_end += 1440
-
-        # Check overlap: two ranges overlap if one starts before the other ends
-        if new_start_min < e_end and e_start < new_end_min:
+        if any(
+            a_start < b_end and b_start < a_end
+            for a_start, a_end in spans(new_entry)
+            for b_start, b_end in spans(entry)
+        ):
             conflicts.append({
                 "time_start": entry.time_start,
                 "time_end": entry.time_end,
@@ -1436,6 +1349,34 @@ def _detect_conflicts(entries_list, new_entry, old_start=None, old_end=None):
             })
 
     return conflicts
+
+
+def _add_to_days(scheduler, preset_name, days, entry):
+    """Put a copy of `entry` in each day. Returns (days done, days not found).
+
+    A block already at the same times is replaced, so copying twice, or
+    copying to five weekdays that share one list, leaves one block.
+    """
+    done, missing = [], []
+    for day in days:
+        target = _get_entries_list(scheduler, preset_name, day)
+        if target is None:
+            missing.append(day)
+            continue
+        target[:] = [
+            e for e in target
+            if (e.time_start, e.time_end) != (entry.time_start, entry.time_end)
+        ]
+        target.append(dataclasses.replace(entry))
+        target.sort(key=lambda e: e.time_start)
+        done.append(day)
+    return done, missing
+
+
+def _moment(value: str) -> datetime:
+    """Read an ISO date-time; one without a zone is UTC, as models reads it."""
+    moment = datetime.fromisoformat(value)
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def _time_to_min(time_str):
@@ -1446,7 +1387,7 @@ def _time_to_min(time_str):
 
 def _get_entries_list(scheduler, preset_name, day):
     """Get the mutable entries list for a given preset/day combo."""
-    from .const import WEEKDAYS, WEEKEND, ALL_DAYS
+    from .const import WEEKDAYS, WEEKEND
 
     if preset_name and preset_name in scheduler.presets:
         preset = scheduler.presets[preset_name]
@@ -1466,6 +1407,7 @@ def _get_entries_list(scheduler, preset_name, day):
         return scheduler.schedule.weekday.entries
     if day_lower in ("weekend",) or day_lower in WEEKEND:
         return scheduler.schedule.weekend.entries
+    return None
 
 
 # ── Vacation mode ──────────────────────────────────────────────────────────────
@@ -1473,7 +1415,7 @@ def _get_entries_list(scheduler, preset_name, day):
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "gttc/set_vacation",
-        vol.Required("setback_temp"): vol.Coerce(float),
+        vol.Required("setback_temp"): _temp,
         vol.Required("start_dt"): str,
         vol.Required("end_dt"): str,
         vol.Optional("label"): str,
@@ -1481,13 +1423,20 @@ def _get_entries_list(scheduler, preset_name, day):
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_set_vacation(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Activate vacation mode with a return date."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
+    try:
+        start, end = _moment(msg["start_dt"]), _moment(msg["end_dt"])
+    except ValueError:
+        connection.send_error(msg["id"], "invalid_date", "Vacation dates could not be read")
+        return
+    if end <= start or end <= datetime.now(timezone.utc):
+        connection.send_error(
+            msg["id"], "invalid_date", "The return date must be later than the start, and not past"
+        )
         return
     await coordinator.async_set_vacation(
         setback_temp=msg["setback_temp"],
@@ -1505,14 +1454,11 @@ async def ws_set_vacation(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_clear_vacation(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Cancel vacation mode."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
     await coordinator.async_clear_vacation()
     connection.send_result(msg["id"], {"success": True})
 
@@ -1527,14 +1473,11 @@ async def ws_clear_vacation(
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_activate_timed_preset(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Activate a boost/warm-up/cool-down timed temperature adjustment."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
     from .const import BOOST_TYPES
     if msg["boost_type"] not in BOOST_TYPES:
         connection.send_error(msg["id"], "invalid_type", f"Unknown boost type: {msg['boost_type']}")
@@ -1554,19 +1497,16 @@ async def ws_activate_timed_preset(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "gttc/get_runtime_history",
-        vol.Optional("days"): int,
+        vol.Optional("days"): vol.All(int, vol.Range(min=1)),
         vol.Optional("entry_id"): str,
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_get_runtime_history(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Return daily HVAC runtime history."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
     days = msg.get("days", 30)
     history = coordinator.runtime_history[-days:]
     connection.send_result(msg["id"], {
@@ -1585,23 +1525,18 @@ async def ws_get_runtime_history(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "gttc/get_action_log",
-        vol.Optional("limit"): int,
+        vol.Optional("limit"): vol.All(int, vol.Range(min=1)),
         vol.Optional("entry_id"): str,
     }
 )
 @websocket_api.async_response
+@_with_coordinator
 async def ws_get_action_log(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict, coordinator
 ) -> None:
     """Return the why-based action log."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_found", "No GTTC instance found")
-        return
     limit = msg.get("limit", 100)
     connection.send_result(msg["id"], {
         "log": list(coordinator.action_log[-limit:]),
         "current_reason": coordinator._last_action_reason,
     })
-
-    return None

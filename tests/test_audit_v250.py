@@ -25,6 +25,11 @@ def _t6(coord, **attrs):
     return t6, others
 
 
+def _alerts(coord):
+    return [c for c in coord.hass.services.async_call.call_args_list
+            if c.args[0] in ("notify", "persistent_notification")]
+
+
 # --------------------------------------------------------------------------- fan
 @pytest.mark.asyncio
 async def test_fan_uses_the_thermostats_own_continuous_mode():
@@ -128,7 +133,7 @@ async def test_a_heat_pump_holding_temperature_is_not_a_failure():
     coord._hvac_run_start = datetime.now(timezone.utc) - timedelta(minutes=90)
     coord._hvac_run_start_temp = 70.0
     await coord._update_runtime_tracking()
-    assert not any(c.args[0] == "notify" for c in coord.hass.services.async_call.call_args_list)
+    assert not _alerts(coord)
 
 
 @pytest.mark.asyncio
@@ -142,5 +147,17 @@ async def test_a_real_shortfall_alerts_once():
         coord._hvac_run_start = datetime.now(timezone.utc) - timedelta(minutes=60)
         coord._hvac_run_start_temp = 66.0
         await coord._update_runtime_tracking()
-    notes = [c for c in coord.hass.services.async_call.call_args_list if c.args[0] == "notify"]
-    assert len(notes) == 1
+    assert [c.args[:2] for c in _alerts(coord)] == [("persistent_notification", "create")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exists,service", [
+    (True, ("notify", "mobile_app_test")),
+    (False, ("persistent_notification", "create")),
+])
+async def test_the_alert_goes_to_the_chosen_phone_only_if_it_exists(exists, service):
+    coord = _coord(outdoor=40.0)
+    coord.notify_service = "mobile_app_test"
+    coord.hass.services.has_service = MagicMock(return_value=exists)
+    await coord._notify_heating_failure(60.0, 0.1)
+    assert [c.args[:2] for c in _alerts(coord)] == [service]

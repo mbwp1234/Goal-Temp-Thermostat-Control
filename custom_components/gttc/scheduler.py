@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, time, timezone
+from dataclasses import replace
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
 from .const import (
@@ -24,6 +25,11 @@ from .models import DaySchedule, PresetSchedule, Schedule, ScheduleEntry
 _LOGGER = logging.getLogger(__name__)
 
 
+def _copy_day(entries: list[ScheduleEntry]) -> DaySchedule:
+    """A day with its own copies, so editing one day leaves the others alone."""
+    return DaySchedule(entries=[replace(e) for e in entries])
+
+
 def _default_presets(temp_min: float, temp_max: float) -> dict[str, PresetSchedule]:
     """Create default preset schedules.
 
@@ -33,12 +39,7 @@ def _default_presets(temp_min: float, temp_max: float) -> dict[str, PresetSchedu
       10% annual savings on heating/cooling.
     - Away:   temp_min + 4 (≈54-62°F) — DOE recommends lowering the
       thermostat 7-10°F for 8+ hours when away.
-
-    Previous defaults used ``mid + 4`` for comfort (74°F with 50-90
-    range) and ``mid - 2`` (68°F) for sleep, which were warmer than
-    optimal for energy efficiency.
     """
-    mid = round((temp_min + temp_max) / 2)
     # DOE recommends 68°F for occupied heating; clamp to configured range
     comfort = max(temp_min, min(temp_max, 68.0))
     # DOE recommends 60-65°F for sleep; use 62°F as a good balance
@@ -75,7 +76,7 @@ def _default_presets(temp_min: float, temp_max: float) -> dict[str, PresetSchedu
         presets[name] = PresetSchedule(
             name=name,
             label=label,
-            schedule={day: DaySchedule(entries=list(entries)) for day in ALL_DAYS},
+            schedule={day: _copy_day(entries) for day in ALL_DAYS},
         )
 
     return presets
@@ -103,25 +104,26 @@ class Scheduler:
             day_name = now.strftime("%A").lower()
             current_time = now.time()
 
-            # If a preset is active, use the preset schedule
-            if self.schedule.active_preset and self.schedule.active_preset in self.presets:
-                preset = self.presets[self.schedule.active_preset]
-                day_schedule = preset.schedule.get(day_name)
-                if day_schedule:
-                    return self._find_entry_for_time(day_schedule, current_time)
-
-            # Per-day mode
-            if self.schedule.mode == SCHEDULE_MODE_PER_DAY:
-                day_schedule = self.schedule.per_day.get(day_name)
-                if day_schedule:
-                    return self._find_entry_for_time(day_schedule, current_time)
+            day_schedule = self._resolve_day_schedule(day_name)
+            entry = (
+                self._find_entry_for_time(day_schedule, current_time) if day_schedule else None
+            )
+            if entry is not None:
+                return entry
+            # Nothing today covers this hour: last night's overnight entry may
+            # still be running
+            yesterday = self._resolve_day_schedule(
+                (now - timedelta(days=1)).strftime("%A").lower()
+            )
+            if yesterday is None:
                 return None
-
-            # Weekday/weekend mode (default)
-            if day_name in WEEKDAYS:
-                return self._find_entry_for_time(self.schedule.weekday, current_time)
-            else:
-                return self._find_entry_for_time(self.schedule.weekend, current_time)
+            wrapped = DaySchedule(
+                entries=[e for e in yesterday.entries if e.end_time < e.start_time]
+            )
+            entry = self._find_entry_for_time(wrapped, current_time)
+            if entry is not None and current_time < entry.start_time:
+                return entry
+            return None
         except Exception as err:
             _LOGGER.warning("Error getting current schedule entry: %s", err)
             return None
@@ -129,8 +131,8 @@ class Scheduler:
     def get_next_entry(self, now: datetime | None = None) -> tuple[ScheduleEntry | None, int]:
         """Get the next schedule entry and minutes until it starts.
 
-        Returns (entry, minutes_until_start).  If there is no next entry
-        today, returns (None, 0).
+        Looks through the coming week, so late in the evening the answer is
+        tomorrow's first entry.  Returns (None, 0) when there is none at all.
         """
         if not self.enabled:
             return None, 0
@@ -139,14 +141,19 @@ class Scheduler:
             if now is None:
                 now = datetime.now(timezone.utc).astimezone()
 
-            day_name = now.strftime("%A").lower()
-            current_time = now.time()
-
-            day_schedule = self._resolve_day_schedule(day_name)
-            if day_schedule is None:
-                return None, 0
-
-            return self._find_next_entry(day_schedule, current_time)
+            for ahead in range(8):
+                day = (now + timedelta(days=ahead)).strftime("%A").lower()
+                day_schedule = self._resolve_day_schedule(day)
+                if day_schedule is None:
+                    continue
+                entry, gap = self._find_next_entry(
+                    day_schedule, now.time() if ahead == 0 else None
+                )
+                if entry is not None:
+                    return entry, gap + (
+                        ahead * 1440 - (now.hour * 60 + now.minute) if ahead else 0
+                    )
+            return None, 0
         except Exception as err:
             _LOGGER.warning("Error getting next schedule entry: %s", err)
             return None, 0
@@ -165,10 +172,12 @@ class Scheduler:
         return self.schedule.weekend
 
     def _find_next_entry(
-        self, day_schedule: DaySchedule, current_time: time
+        self, day_schedule: DaySchedule, current_time: time | None
     ) -> tuple[ScheduleEntry | None, int]:
-        """Find the first entry whose start_time is after current_time."""
-        current_minutes = current_time.hour * 60 + current_time.minute
+        """First entry starting after current_time (None: from midnight on)."""
+        current_minutes = (
+            current_time.hour * 60 + current_time.minute if current_time is not None else -1
+        )
         best: ScheduleEntry | None = None
         best_gap: int = 9999
 
@@ -183,7 +192,9 @@ class Scheduler:
             except Exception:
                 continue
 
-        return best, best_gap if best else 0
+        if best is None:
+            return None, 0
+        return best, best_gap + min(current_minutes, 0)
 
     def _find_entry_for_time(
         self, day_schedule: DaySchedule, current_time: time
@@ -311,90 +322,46 @@ class Scheduler:
         self, source_day: str, target_days: list[str], preset_name: str | None = None
     ) -> list[str]:
         """Copy all entries from one day to other days. Returns list of successfully copied days."""
-        copied = []
-        if preset_name and preset_name in self.presets:
-            preset = self.presets[preset_name]
-            source = preset.schedule.get(source_day.lower())
+        source_day = source_day.lower()
+        targets = [d.lower() for d in target_days]
+        copied: list[str] = []
+
+        if (preset_name and preset_name in self.presets) or (
+            self.schedule.mode == SCHEDULE_MODE_PER_DAY
+        ):
+            days = (
+                self.presets[preset_name].schedule
+                if preset_name and preset_name in self.presets
+                else self.schedule.per_day
+            )
+            source = days.get(source_day)
             if not source:
                 return copied
-            for day in target_days:
-                day_lower = day.lower()
-                if day_lower in preset.schedule and day_lower != source_day.lower():
-                    preset.schedule[day_lower] = DaySchedule(
-                        entries=[
-                            ScheduleEntry(
-                                time_start=e.time_start,
-                                time_end=e.time_end,
-                                target_temp=e.target_temp,
-                                zone_id=e.zone_id,
-                                cooling_temp=e.cooling_temp,
-                            )
-                            for e in source.entries
-                        ]
-                    )
-                    copied.append(day_lower)
+            for day in targets:
+                if day != source_day and day in ALL_DAYS:
+                    days[day] = _copy_day(source.entries)
+                    copied.append(day)
             return copied
 
-        # Non-preset mode
-        source_day_lower = source_day.lower()
-        if self.schedule.mode == "per_day":
-            source_ds = self.schedule.per_day.get(source_day_lower)
-            if not source_ds:
-                return copied
-            for day in target_days:
-                day_lower = day.lower()
-                if day_lower != source_day_lower and day_lower in ALL_DAYS:
-                    self.schedule.per_day[day_lower] = DaySchedule(
-                        entries=[
-                            ScheduleEntry(
-                                time_start=e.time_start,
-                                time_end=e.time_end,
-                                target_temp=e.target_temp,
-                                zone_id=e.zone_id,
-                                cooling_temp=e.cooling_temp,
-                            )
-                            for e in source_ds.entries
-                        ]
-                    )
-                    copied.append(day_lower)
-        else:
-            # weekday/weekend mode: copy between weekday and weekend
-            if source_day_lower in WEEKDAYS or source_day_lower == "weekday":
-                source_ds = self.schedule.weekday
-            elif source_day_lower in WEEKEND or source_day_lower == "weekend":
-                source_ds = self.schedule.weekend
-            else:
-                return copied
-            for day in target_days:
-                day_lower = day.lower()
-                if day_lower in WEEKDAYS or day_lower == "weekday":
-                    self.schedule.weekday = DaySchedule(
-                        entries=[
-                            ScheduleEntry(
-                                time_start=e.time_start,
-                                time_end=e.time_end,
-                                target_temp=e.target_temp,
-                                zone_id=e.zone_id,
-                                cooling_temp=e.cooling_temp,
-                            )
-                            for e in source_ds.entries
-                        ]
-                    )
-                    copied.append(day_lower)
-                elif day_lower in WEEKEND or day_lower == "weekend":
-                    self.schedule.weekend = DaySchedule(
-                        entries=[
-                            ScheduleEntry(
-                                time_start=e.time_start,
-                                time_end=e.time_end,
-                                target_temp=e.target_temp,
-                                zone_id=e.zone_id,
-                                cooling_temp=e.cooling_temp,
-                            )
-                            for e in source_ds.entries
-                        ]
-                    )
-                    copied.append(day_lower)
+        # Weekday/weekend mode: the two lists are all there is to copy between
+        def group(day: str) -> str | None:
+            if day in WEEKDAYS or day == "weekday":
+                return "weekday"
+            if day in WEEKEND or day == "weekend":
+                return "weekend"
+            return None
+
+        source_group = group(source_day)
+        if source_group is None:
+            return copied
+        source = getattr(self.schedule, source_group)
+        for day in targets:
+            target_group = group(day)
+            if target_group is None:
+                continue
+            if target_group != source_group:
+                setattr(self.schedule, target_group, _copy_day(source.entries))
+            copied.append(day)
         return copied
 
     def export_schedule(self) -> dict[str, Any]:
@@ -409,16 +376,21 @@ class Scheduler:
     def import_schedule(self, data: dict[str, Any]) -> bool:
         """Import a schedule from exported JSON data. Returns True on success."""
         try:
-            if "schedule" in data:
-                self.schedule = Schedule.from_dict(data["schedule"])
-            if "presets" in data:
-                imported_presets = {
-                    k: PresetSchedule.from_dict(v)
-                    for k, v in data["presets"].items()
-                }
-                self.presets.update(imported_presets)
+            # Read all of it before changing anything: a bad file must leave
+            # the current schedule as it was
+            schedule = Schedule.from_dict(data["schedule"]) if "schedule" in data else None
+            presets = {
+                k: PresetSchedule.from_dict(v)
+                for k, v in data.get("presets", {}).items()
+                if k not in RETIRED_PRESETS
+            }
+            if schedule is not None:
+                self.schedule = schedule
+            self.presets.update(presets)
+            if self.schedule.active_preset not in self.presets:
+                self.schedule.active_preset = None
             if "enabled" in data:
-                self.enabled = data["enabled"]
+                self.enabled = bool(data["enabled"])
             return True
         except Exception as err:
             _LOGGER.error("Error importing schedule: %s", err)

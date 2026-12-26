@@ -246,4 +246,4 @@ async def test_below_the_hard_floor_only_a_hold_cools():
     assert coord.cool_locked_out is True
     await coord.async_set_range(68.0, 72.0)
     await coord._update_heat_cool(up)
-    assert _calls(coord, "set_temperature")[-1]["target_temp_high"] == 72.0
+    assert _calls(coord, "set_temperature")[-1]["target_temp_high"] == 70.0  # 72 upstairs, wall reads 2° under
