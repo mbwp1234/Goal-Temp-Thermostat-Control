@@ -99,7 +99,7 @@ class ScheduleModeSelect(CoordinatorEntity, SelectEntity):
             self.coordinator.scheduler.set_schedule_mode(SCHEDULE_MODE_PER_DAY)
         else:
             self.coordinator.scheduler.set_schedule_mode(SCHEDULE_MODE_WEEKDAY_WEEKEND)
-        await self.coordinator.async_save()
+        await self.coordinator.async_apply()
 
 
 class SeasonModeSelect(CoordinatorEntity, SelectEntity):
@@ -107,8 +107,7 @@ class SeasonModeSelect(CoordinatorEntity, SelectEntity):
 
     Switching season immediately updates the real thermostat's HVAC mode (heat
     or cool) and causes all schedule entries to use their season-appropriate
-    target temperatures.  The system never switches automatically — this entity
-    is always the authoritative control.
+    target temperatures.  The Auto Season Switch, when on, changes it too.
     """
 
     _attr_has_entity_name = True

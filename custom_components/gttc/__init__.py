@@ -3,18 +3,17 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
 
 import voluptuous as vol
 
 from homeassistant.components.frontend import async_register_built_in_panel
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_TEMPERATURE
+from homeassistant.const import ATTR_TEMPERATURE, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
 
-from .api import async_register_api
+from .api import _clock, _temp, async_register_api, clear_undo
 from .const import (
     CONF_ZONES,
     DOMAIN,
@@ -78,6 +77,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Listen for options updates
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
+    # Restarting Home Assistant does not unload entries, so save on the way out
+    async def _save_on_stop(_event) -> None:
+        await coordinator.async_save()
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _save_on_stop)
+    )
+
     return True
 
 
@@ -89,6 +96,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if coordinator is not None:
             coordinator.async_shutdown_physical_override_watch()
             await coordinator.async_save()
+        clear_undo(entry.entry_id)
 
     # Unregister services and panel if no more entries
     if not hass.data.get(DOMAIN):
@@ -113,7 +121,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def _async_update_listener(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> None:
-    """Handle options update - reload the integration."""
+    """Reload for a changed entry, unless the change is already running."""
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None and coordinator.entry_is_live(entry.data):
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 
@@ -215,8 +226,7 @@ def _register_services(hass: HomeAssistant) -> None:
             coordinator.scheduler.set_weekend_schedule(entries)
         else:
             coordinator.scheduler.set_day_schedule(day, entries)
-        await coordinator.async_save()
-
+        await coordinator.async_schedule_changed()
 
     async def handle_set_preset(call: ServiceCall) -> None:
         preset = call.data["preset"]
@@ -226,7 +236,8 @@ def _register_services(hass: HomeAssistant) -> None:
             return
         if not coordinator.scheduler.activate_preset(preset):
             _LOGGER.error("Unknown preset '%s'", preset)
-        await coordinator.async_save()
+            return
+        await coordinator.async_apply()
 
     hass.services.async_register(
         DOMAIN,
@@ -235,7 +246,7 @@ def _register_services(hass: HomeAssistant) -> None:
         schema=vol.Schema(
             {
                 vol.Required("zone_id"): cv.string,
-                vol.Required(ATTR_TEMPERATURE): vol.Coerce(float),
+                vol.Required(ATTR_TEMPERATURE): _temp,
                 vol.Optional("entry_id"): cv.string,
             }
         ),
@@ -253,9 +264,11 @@ def _register_services(hass: HomeAssistant) -> None:
                     [
                         vol.Schema(
                             {
-                                vol.Required("time_start"): cv.string,
-                                vol.Required("time_end"): cv.string,
-                                vol.Required("target_temp"): vol.Coerce(float),
+                                vol.Required("time_start"): _clock,
+                                vol.Required("time_end"): _clock,
+                                vol.Required("target_temp"): _temp,
+                                vol.Optional("cooling_temp"): _temp,
+                                vol.Optional("away_temp"): _temp,
                                 vol.Optional("zone_id"): cv.string,
                             }
                         )
@@ -289,8 +302,7 @@ def _register_services(hass: HomeAssistant) -> None:
         if coordinator.zone_manager.assign_sensor_to_zone(
             zone_id, sensor_entity, sensor_type
         ):
-            await coordinator.async_save()
-            coordinator.async_set_updated_data(coordinator._build_state_dict())
+            await coordinator.async_apply()
         else:
             _LOGGER.error("Failed to assign sensor '%s' to zone '%s'", sensor_entity, zone_id)
 
@@ -305,8 +317,7 @@ def _register_services(hass: HomeAssistant) -> None:
         if coordinator.zone_manager.remove_sensor_from_zone(
             zone_id, sensor_entity, sensor_type
         ):
-            await coordinator.async_save()
-            coordinator.async_set_updated_data(coordinator._build_state_dict())
+            await coordinator.async_apply()
         else:
             _LOGGER.error("Sensor '%s' not found in zone '%s'", sensor_entity, zone_id)
 

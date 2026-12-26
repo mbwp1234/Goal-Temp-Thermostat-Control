@@ -199,7 +199,6 @@ HEATING_FAILURE_TEMP_DELTA = 0.5   # minimum expected temperature change (°F)
 HEATING_FAILURE_SHORTFALL = 1.5    # ...while still this far below the heat setpoint
 HEATING_FAILURE_MIN_OUTDOOR = 25.0 # colder than this, a heat pump falling short is expected
 HEATING_FAILURE_COOLDOWN_H = 12    # at most one alert per this many hours
-BRIAN_NOTIFY_SERVICE = "mobile_app_brians_iphone"
 
 # Timed presets / boost buttons
 BOOST_TYPES = {

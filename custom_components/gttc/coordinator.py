@@ -1,6 +1,8 @@
 """Data coordinator for GTTC."""
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import math
 from datetime import datetime, timedelta, timezone
@@ -12,9 +14,10 @@ from homeassistant.components.climate import (
 )
 from homeassistant.const import ATTR_TEMPERATURE
 from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
     ACTION_LOG_MAX,
@@ -29,19 +32,16 @@ from .const import (
     ACTION_REASON_OVERHEAT,
     ACTION_REASON_WARM_ZONE,
     BOOST_TYPES,
-    BRIAN_NOTIFY_SERVICE,
     CONF_AUTO_SEASON_SWITCH,
     CONF_AWAY_TEMP,
     CONF_COOLING_AWAY_TEMP,
     CONF_COOLING_COMFORT,
     CONF_MANUAL_OVERRIDE_MINUTES,
     CONF_OUTDOOR_TEMP_SENSOR,
-    CONF_SCHEDULE_ENABLED,
     CONF_SEASONAL_RECOMMEND_HOURS,
     CONF_TEMP_MAX,
     CONF_TEMP_MIN,
     CONF_THERMOSTAT,
-    CONF_WINDOW_SENSORS,
     DEFAULT_AUTO_SEASON_SWITCH,
     DEFAULT_AWAY_TEMP,
     DEFAULT_COOLING_AWAY,
@@ -126,7 +126,21 @@ RANGE_WRITE_SETTLE = timedelta(seconds=30)
 # long (and no one claimed it at the wall), write ours again — at most once
 # per RANGE_REWRITE_INTERVAL so a thermostat that refuses cannot loop us.
 RANGE_MISMATCH_GRACE = timedelta(seconds=60)
+SAVE_VOLATILE = frozenset(
+    {
+        "saved_at", "zone_offsets", "today_runtime", "last_heat_call", "last_cool_call",
+        "runtime_history", "action_log",
+    }
+)
+SETPOINT_MISMATCH_GRACE = timedelta(minutes=2)
 RANGE_REWRITE_INTERVAL = timedelta(minutes=5)
+# A cycle that changed nothing worth keeping still saves this often, so the
+# day's minutes and the smoothed offsets survive a crash (a clean stop saves).
+SAVE_INTERVAL = timedelta(minutes=10)
+# Several schedule edits in a row reach the thermostat once, not once each
+SCHEDULE_APPLY_DELAY_S = 3
+# Longest stretch one cycle may add to the day's running minutes
+MAX_TICK_MIN = 2.0
 
 
 
@@ -183,6 +197,7 @@ class GTTCCoordinator(DataUpdateCoordinator):
         # optional humidity and a fallback entity read when the sensor is out.
         # Display only; nothing in the control loop reads them.
         self.rooms: list[dict] = [dict(r) for r in data.get("rooms", []) if isinstance(r, dict)]
+        self.notify_service: str = data.get("notify_service") or ""
         self._outdoor_temp: float | None = None
         self._outdoor_last: tuple[float, datetime] | None = None
         self._window_open_since: datetime | None = None
@@ -303,8 +318,7 @@ class GTTCCoordinator(DataUpdateCoordinator):
         # Outside readings through the day, so a saved day carries its
         # average rather than whatever it read at midnight
         self._today_outdoor_sum: float = 0.0
-        self._today_outdoor_n: int = 0
-        self._last_runtime_save: datetime | None = None
+        self._today_outdoor_n: float = 0.0
 
         # Physical override detection — setpoint changes made at the wall unit
         # (or by anything other than GTTC) are promoted to a full manual
@@ -325,6 +339,19 @@ class GTTCCoordinator(DataUpdateCoordinator):
         self._fan_restore_mode: str | None = None
         # zone id → (smoothed wall−zone offset, when)
         self._offset_filter: dict[str, tuple[float, datetime]] = {}
+        self._live_entry_data: dict | None = None
+
+        # One control cycle at a time: a tap and the 30 s timer can overlap
+        self._cycle_lock = asyncio.Lock()
+        self._unsub_apply = None
+        self._saved_print: str | None = None
+        self._saved_at: datetime | None = None
+
+    # Heat goal to fall back on when no schedule entry applies
+    _base_temp: float | None = None
+    _setpoint_mismatch_since: datetime | None = None
+    _setpoint_rewrite_at: datetime | None = None
+    _last_tick_at: datetime | None = None
 
     @property
     def available(self) -> bool:
@@ -340,7 +367,9 @@ class GTTCCoordinator(DataUpdateCoordinator):
                 self._load_stored_data(stored)
                 first_run = False
         except Exception as err:
-            _LOGGER.warning("Error loading stored data, starting fresh: %s", err)
+            # Starting fresh here would save an empty schedule over the real
+            # one. Let Home Assistant try the setup again instead.
+            raise ConfigEntryNotReady(f"Could not read GTTC's stored data: {err}") from err
 
         # On first run (no stored data), activate the Home preset so the
         # thermostat has a sensible schedule immediately.
@@ -378,6 +407,7 @@ class GTTCCoordinator(DataUpdateCoordinator):
 
     def async_shutdown_physical_override_watch(self) -> None:
         """Remove the thermostat state listener (called on unload)."""
+        self._cancel_pending_apply()
         if self._unsub_thermostat_listener is not None:
             self._unsub_thermostat_listener()
             self._unsub_thermostat_listener = None
@@ -611,7 +641,13 @@ class GTTCCoordinator(DataUpdateCoordinator):
 
     async def _async_apply_physical_override(self, setpoint: float) -> None:
         """Create a manual override from a setpoint change made at the wall unit."""
-        temperature = max(self.temp_min, min(self.temp_max, setpoint))
+        # The configured range is for goals. The wall sits an offset away from
+        # its goal, so the dial may go that much further before it is pulled back.
+        offset = self.applied_zone_offset() or 0.0
+        temperature = max(
+            self.temp_min + min(0.0, offset),
+            min(self.temp_max + max(0.0, offset), setpoint),
+        )
 
         self.manual_override = ManualOverride(
             target_temp=temperature,
@@ -643,13 +679,20 @@ class GTTCCoordinator(DataUpdateCoordinator):
 
     def _load_stored_data(self, data: dict[str, Any]) -> None:
         """Restore state from storage with validation."""
+        # Each on its own: one unreadable zone must not cost the schedule too,
+        # since the next save writes whatever was restored
+        for key, kind, restore in (
+            ("zones", list, self.zone_manager.load_zones),
+            ("active_zone_id", str, self.zone_manager.set_active_zone),
+            ("scheduler", dict, self.scheduler.load),
+        ):
+            if not isinstance(data.get(key), kind):
+                continue
+            try:
+                restore(data[key])
+            except Exception:
+                _LOGGER.exception("Could not restore %s", key)
         try:
-            if "zones" in data and isinstance(data["zones"], list):
-                self.zone_manager.load_zones(data["zones"])
-            if "active_zone_id" in data:
-                self.zone_manager.set_active_zone(data["active_zone_id"])
-            if "scheduler" in data:
-                self.scheduler.load(data["scheduler"])
             if "target_temp" in data and data["target_temp"] is not None:
                 try:
                     self.target_temp = float(data["target_temp"])
@@ -736,74 +779,145 @@ class GTTCCoordinator(DataUpdateCoordinator):
             if isinstance(data.get("action_log"), list):
                 self.action_log = [e for e in data["action_log"] if isinstance(e, dict) and e.get("ts")][-ACTION_LOG_MAX:]
             self._restore_today_runtime(data.get("today_runtime"))
-        except Exception as err:
-            _LOGGER.error("Error restoring state: %s", err)
+            if data.get("base_temp") is not None:
+                self._base_temp = float(data["base_temp"])
+            self._fan_running = bool(data.get("fan_running", False))
+            self._fan_restore_mode = data.get("fan_restore_mode")
+        except Exception:
+            _LOGGER.exception("Error restoring part of GTTC's state")
+
+    def _data_print(self, data: dict[str, Any]) -> str:
+        """What a save would change, leaving out what moves on its own."""
+        kept = {k: v for k, v in data.items() if k not in SAVE_VOLATILE}
+        kept["runtime_history"] = data["runtime_history"][-1:]
+        kept["action_log"] = data["action_log"][-1:]
+        return json.dumps(kept, sort_keys=True, default=str)
+
+    async def _save_if_changed(self) -> None:
+        """Save after a cycle only if something changed, or SAVE_INTERVAL passed.
+
+        Every cycle used to rewrite the whole store, 400 days of history
+        included: about 2,900 writes a day to say nothing new.
+        """
+        now = datetime.now(timezone.utc)
+        if self._saved_at is not None and now - self._saved_at < SAVE_INTERVAL:
+            try:
+                if self._data_print(self._data_to_save()) == self._saved_print:
+                    return
+            except Exception:  # noqa: BLE001 - when unsure, save
+                _LOGGER.debug("Could not compare state before saving", exc_info=True)
+        await self.async_save()
 
     async def async_save(self) -> None:
-        """Persist state to storage."""
+        """Persist state to storage now."""
         try:
-            data = {
-                "zones": self.zone_manager.save_zones(),
-                "active_zone_id": self.zone_manager.active_zone_id,
-                "scheduler": self.scheduler.save(),
-                "target_temp": self.target_temp,
-                "schedule_enabled": self.schedule_enabled,
-                "manual_override": (
-                    self.manual_override.to_dict() if self.manual_override else None
-                ),
-                "window_sensors": self.window_sensors,
-                "windows_open_override": self.windows_open_override,
-                "season": self.season,
-                "cooling_comfort": self.cooling_comfort,
-                "cooling_away_temp": self.cooling_away_temp,
-                "seasonal_recommend_hours": self.seasonal_recommend_hours,
-                "auto_season_switch": self.auto_season_switch,
-                "cooling_conditions_since": (
-                    self._cooling_conditions_since.isoformat()
-                    if self._cooling_conditions_since else None
-                ),
-                "heating_conditions_since": (
-                    self._heating_conditions_since.isoformat()
-                    if self._heating_conditions_since else None
-                ),
-                "cool_lockout_temp": self.cool_lockout_temp,
-                "cool_lockout_rev": COOL_LOCKOUT_REV,
-                "heat_cool_settle_days": self.heat_cool_settle_days,
-                "heat_cool_min_gap": self.heat_cool_min_gap,
-                "last_heat_call": (
-                    self._last_heat_call.isoformat() if self._last_heat_call else None
-                ),
-                "last_cool_call": (
-                    self._last_cool_call.isoformat() if self._last_cool_call else None
-                ),
-                "vacation_mode": (
-                    self.vacation_mode.to_dict() if self.vacation_mode else None
-                ),
-                # The smoothed wall−zone offsets, so a restart steers by them
-                # instead of writing the bare goal first (v2.9.0)
-                "zone_offsets": {
-                    zid: [round(v, 3), at.isoformat()]
-                    for zid, (v, at) in self._offset_filter.items()
-                },
-                "saved_at": datetime.now(timezone.utc).isoformat(),
-                "runtime_history": self.runtime_history[-RUNTIME_HISTORY_MAX_DAYS:],
-                # Survive a restart: the decisions behind History's 24h chart,
-                # and the day's running minutes so far (v2.8.1)
-                "action_log": list(self.action_log[-ACTION_LOG_MAX:]),
-                "today_runtime": {
-                    "date": self._today_date,
-                    "heating_min": round(self._today_heating_min, 1),
-                    "cooling_min": round(self._today_cooling_min, 1),
-                    "outdoor_sum": round(self._today_outdoor_sum, 2),
-                    "outdoor_n": self._today_outdoor_n,
-                },
-            }
+            data = self._data_to_save()
             await self._store.async_save(data)
+            self._saved_print = self._data_print(data)
+            self._saved_at = datetime.now(timezone.utc)
         except Exception as err:
             _LOGGER.error("Error saving state: %s", err)
 
+    def _data_to_save(self) -> dict[str, Any]:
+        """Everything that has to survive a restart."""
+        return {
+            "zones": self.zone_manager.save_zones(),
+            "active_zone_id": self.zone_manager.active_zone_id,
+            "scheduler": self.scheduler.save(),
+            "target_temp": self.target_temp,
+            "schedule_enabled": self.schedule_enabled,
+            "manual_override": (
+                self.manual_override.to_dict() if self.manual_override else None
+            ),
+            "window_sensors": self.window_sensors,
+            "windows_open_override": self.windows_open_override,
+            "season": self.season,
+            "cooling_comfort": self.cooling_comfort,
+            "cooling_away_temp": self.cooling_away_temp,
+            "seasonal_recommend_hours": self.seasonal_recommend_hours,
+            "auto_season_switch": self.auto_season_switch,
+            "cooling_conditions_since": (
+                self._cooling_conditions_since.isoformat()
+                if self._cooling_conditions_since else None
+            ),
+            "heating_conditions_since": (
+                self._heating_conditions_since.isoformat()
+                if self._heating_conditions_since else None
+            ),
+            "cool_lockout_temp": self.cool_lockout_temp,
+            "cool_lockout_rev": COOL_LOCKOUT_REV,
+            "heat_cool_settle_days": self.heat_cool_settle_days,
+            "heat_cool_min_gap": self.heat_cool_min_gap,
+            "last_heat_call": (
+                self._last_heat_call.isoformat() if self._last_heat_call else None
+            ),
+            "last_cool_call": (
+                self._last_cool_call.isoformat() if self._last_cool_call else None
+            ),
+            "vacation_mode": (
+                self.vacation_mode.to_dict() if self.vacation_mode else None
+            ),
+            # The smoothed wall−zone offsets, so a restart steers by them
+            # instead of writing the bare goal first (v2.9.0)
+            "zone_offsets": {
+                zid: [round(v, 3), at.isoformat()]
+                for zid, (v, at) in self._offset_filter.items()
+            },
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+            "runtime_history": self.runtime_history[-RUNTIME_HISTORY_MAX_DAYS:],
+            # Survive a restart: the decisions behind History's 24h chart,
+            # and the day's running minutes so far (v2.8.1)
+            "action_log": list(self.action_log[-ACTION_LOG_MAX:]),
+            "today_runtime": {
+                "date": self._today_date,
+                "heating_min": round(self._today_heating_min, 1),
+                "cooling_min": round(self._today_cooling_min, 1),
+                "outdoor_sum": round(self._today_outdoor_sum, 2),
+                "outdoor_n": round(self._today_outdoor_n, 2),
+            },
+            "base_temp": self._base_temp,
+            # The lockout fan, so a restart hands it back rather than
+            # leaving it running
+            "fan_running": self._fan_running,
+            "fan_restore_mode": self._fan_restore_mode,
+        }
+
     async def _async_update_data(self) -> dict[str, Any]:
-        """Called periodically. Updates all state and adjusts thermostat."""
+        """Called every 30 s, and by async_apply after a change."""
+        async with self._cycle_lock:
+            return await self._run_cycle()
+
+    async def async_apply(self) -> None:
+        """Publish a change, act on it now, and save it.
+
+        Anything that alters what the thermostat should be doing ends here, so
+        it takes effect at once rather than at the next 30 s cycle.
+        """
+        self._cancel_pending_apply()
+        self.async_set_updated_data(self._build_state_dict())
+        data = await self._async_update_data()
+        await self._save_if_changed()
+        self.async_set_updated_data(data)
+
+    async def async_schedule_changed(self) -> None:
+        """Save and publish a schedule edit; act on it once the edits settle."""
+        await self.async_save()
+        self.async_set_updated_data(self._build_state_dict())
+        self._cancel_pending_apply()
+
+        async def _apply(_now) -> None:
+            self._unsub_apply = None
+            await self.async_apply()
+
+        self._unsub_apply = async_call_later(self.hass, SCHEDULE_APPLY_DELAY_S, _apply)
+
+    def _cancel_pending_apply(self) -> None:
+        if self._unsub_apply is not None:
+            self._unsub_apply()
+            self._unsub_apply = None
+
+    async def _run_cycle(self) -> dict[str, Any]:
+        """Read everything, decide, and write the thermostat if it changed."""
         try:
             # Check real thermostat availability
             state = self.hass.states.get(self.thermostat_entity)
@@ -820,6 +934,13 @@ class GTTCCoordinator(DataUpdateCoordinator):
 
             # Read real thermostat state
             self._read_thermostat_state()
+
+            # A season change that never reached the thermostat. Nothing else is
+            # written until it does: a heating setpoint in cool mode runs the AC.
+            if self._season_mode_pending:
+                await self._apply_season_hvac_mode()
+                if self._season_mode_pending:
+                    return self._build_state_dict()
 
             # Get current temp from active zone
             active_zone = self.zone_manager.active_zone
@@ -841,6 +962,9 @@ class GTTCCoordinator(DataUpdateCoordinator):
             # Track HVAC runtime and check for heating failure
             await self._update_runtime_tracking()
 
+            # Read outdoor temperature sensor (if configured)
+            self._outdoor_temp = self._read_outdoor_temp()
+
             # Suspend thermostat control when a window is open — running
             # heating/cooling against an open window wastes energy.
             if self._are_windows_open():
@@ -852,8 +976,7 @@ class GTTCCoordinator(DataUpdateCoordinator):
                         max(self.get_thermostat_min_temp(), HEAT_COOL_PARK_LOW),
                         min(self.get_thermostat_max_temp(), HEAT_COOL_PARK_HIGH),
                     )
-                    if self._last_thermostat_range != park:
-                        await self._set_thermostat_range(*park)
+                    if self._last_thermostat_range != park and await self._set_thermostat_range(*park):
                         self._last_thermostat_range = park
                     self._log_action(ACTION_REASON_WINDOW, park[0], park[1])
                     self._cooling_conditions_since = None
@@ -878,9 +1001,10 @@ class GTTCCoordinator(DataUpdateCoordinator):
                     self._last_thermostat_temp is None
                     or abs(park_temp - self._last_thermostat_temp) >= TEMP_HYSTERESIS
                 ):
-                    await self._set_thermostat_temp(park_temp)
-                    self._last_thermostat_temp = park_temp
-                self._log_action(ACTION_REASON_WINDOW, park_temp or self.target_temp or 0)
+                    if await self._set_thermostat_temp(park_temp):
+                        self._last_thermostat_temp = park_temp
+                if park_temp is not None:
+                    self._log_action(ACTION_REASON_WINDOW, park_temp)
                 # Indoor readings mean nothing with a window open, and the
                 # recommendation is not re-evaluated on this path: a running
                 # countdown would keep "counting" hours nobody checked and
@@ -922,15 +1046,13 @@ class GTTCCoordinator(DataUpdateCoordinator):
                     )
                     self._is_heat_pump = fresh
 
-            # Read outdoor temperature sensor (if configured)
-            self._outdoor_temp = self._read_outdoor_temp()
-
             # Update season switch recommendation; auto-switches if enabled
             self._update_season_recommendation()
 
             if self.season == SEASON_HEAT_COOL:
                 await self._update_heat_cool(active_zone)
-                await self.async_save()
+                self._note_base_temp(None, self.target_low)
+                await self._save_if_changed()
                 return self._build_state_dict()
 
             # Determine target temperature (priority hierarchy)
@@ -973,23 +1095,27 @@ class GTTCCoordinator(DataUpdateCoordinator):
                 if self._last_thermostat_temp is None or abs(
                     thermostat_target - self._last_thermostat_temp
                 ) >= TEMP_HYSTERESIS:
-                    if (
+                    raised = (
                         self._last_thermostat_temp is not None
                         and thermostat_target > self._last_thermostat_temp
                         and self.hvac_mode == HVACMode.HEAT
-                    ):
-                        self._last_heat_raise_at = datetime.now(timezone.utc)
-                    await self._set_thermostat_temp(thermostat_target)
-                    self._last_thermostat_temp = thermostat_target
+                    )
+                    if await self._set_thermostat_temp(thermostat_target):
+                        self._last_thermostat_temp = thermostat_target
+                        self._setpoint_mismatch_since = None
+                        if raised:
+                            self._last_heat_raise_at = datetime.now(timezone.utc)
+                else:
+                    await self._rewrite_lost_setpoint()
 
             self.target_temp = desired_temp
+            self._note_base_temp(action_reason, desired_temp)
 
-            # Save state periodically
-            await self.async_save()
+            await self._save_if_changed()
 
             return self._build_state_dict()
         except Exception as err:
-            _LOGGER.error("Error in coordinator update: %s", err)
+            _LOGGER.exception("Error in coordinator update: %s", err)
             return self._build_state_dict()
 
     def _build_state_dict(self) -> dict[str, Any]:
@@ -1207,8 +1333,10 @@ class GTTCCoordinator(DataUpdateCoordinator):
         # 4. Fall back to seasonal comfort or last known target
         if in_cooling:
             return self.cooling_comfort, ACTION_REASON_FALLBACK
-        temp = self.target_temp if self.target_temp is not None else self._default_comfort_temp
-        return temp, ACTION_REASON_FALLBACK
+        for temp in (self._base_temp, self.target_temp):
+            if temp is not None:
+                return temp, ACTION_REASON_FALLBACK
+        return self._default_comfort_temp, ACTION_REASON_FALLBACK
 
     # ------------------------------------------------------------------
     # Outdoor temperature integration
@@ -1235,7 +1363,7 @@ class GTTCCoordinator(DataUpdateCoordinator):
         return None
 
     def _calculate_thermostat_target(
-        self, desired_temp: float | None, active_zone
+        self, desired_temp: float | None, active_zone, *, cooling: bool | None = None
     ) -> float | None:
         """Adjust thermostat target using zone sensor feedback.
 
@@ -1247,22 +1375,32 @@ class GTTCCoordinator(DataUpdateCoordinator):
           offset = 68 - 70 = -2  →  thermostat target = 71 + (-2) = 69
           Thermostat heats to 69 at its sensor, zone lands at ~71.
 
-        During a manual override the offset is skipped so the thermostat is
-        set to exactly what the user requested — not an offset-inflated value
-        that causes the zone to overshoot the override goal.
+        A hold or a boost set in GTTC is a goal for the zone like any other
+        and gets the same correction: 71 means 71 in the watched room. Until
+        v2.17.0 it was written to the wall bare, so with the wall reading two
+        degrees over the bedroom a 71 hold let the bedroom sink to 69. Two
+        exceptions. A hold dialled on the wall unit itself is left exactly as
+        dialled. And a cooling hold is never written warmer than was asked:
+        with a warm crowd round the thermostat and the watched bedroom already
+        at goal, the correction would keep the AC from running for them.
+
+        `cooling` says which end this is; left out, the mode decides.
         """
         if desired_temp is None:
             return None
 
-        # Skip offset correction during a manual override so the T6 target
-        # matches the override temp exactly and doesn't overshoot.
-        if self.manual_override and not self.manual_override.is_expired:
-            return desired_temp
-
+        # Read it even when it goes unused, so the smoothing keeps running
         offset = self._zone_offset(active_zone)
+        override = self.manual_override
+        if override and not override.is_expired and override.is_physical:
+            return desired_temp
         if offset is not None:
             # Cap offset to prevent extreme corrections
             offset = max(-MAX_TEMP_OFFSET, min(MAX_TEMP_OFFSET, offset))
+            if cooling is None:
+                cooling = self.hvac_mode == HVACMode.COOL
+            if cooling and override and not override.is_expired:
+                offset = min(0.0, offset)
             adjusted = desired_temp + offset
             # temp_min/temp_max bound the GOAL (dial, holds, schedule); the
             # wall target may sit an offset beyond them, or a warm upstairs
@@ -1310,6 +1448,22 @@ class GTTCCoordinator(DataUpdateCoordinator):
             value += (raw - value) * (1 - math.exp(-dt / OFFSET_TAU.total_seconds()))
         self._offset_filter[zone.id] = (value, now)
         return value
+
+    def forget_zone(self, zone_id: str) -> None:
+        """Drop what was learned about a zone that no longer exists."""
+        self._offset_filter.pop(zone_id, None)
+
+    def applied_zone_offset(self) -> float | None:
+        """The active zone's offset as last steered by. Reads, never updates."""
+        zone = self.zone_manager.active_zone
+        held = self._offset_filter.get(zone.id) if zone else None
+        if held is None:
+            return None
+        value, at = held
+        if zone.current_temp is None or self._get_thermostat_current_temp() is None:
+            age = (datetime.now(timezone.utc) - at).total_seconds()
+            value *= math.exp(-age / OFFSET_STALE_DECAY.total_seconds())
+        return max(-MAX_TEMP_OFFSET, min(MAX_TEMP_OFFSET, value))
 
     def _restore_offsets(self, raw: Any) -> None:
         """Put back the smoothed wall−zone offsets saved before a restart."""
@@ -1471,12 +1625,20 @@ class GTTCCoordinator(DataUpdateCoordinator):
             zone_id=self.zone_manager.active_zone_id,
         )
 
-        # Apply immediately
-        await self._set_thermostat_temp(temperature)
-        self._last_thermostat_temp = temperature
+        self._log_action(ACTION_REASON_OVERRIDE, temperature)
+        await self._write_hold(temperature)
         await self.async_save()
 
         self.async_set_updated_data(self._build_state_dict())
+
+    async def _write_hold(self, goal: float) -> None:
+        """Send a new hold or boost to the wall now rather than next cycle."""
+        if self._are_windows_open():
+            return  # parked: the hold takes over when the window closes
+        async with self._cycle_lock:
+            target = self._calculate_thermostat_target(goal, self.zone_manager.active_zone)
+            if await self._set_thermostat_temp(target):
+                self._last_thermostat_temp = target
 
     async def async_set_range(self, low: float, high: float) -> None:
         """Hold a heat/cool band (from the climate entity or a dashboard)."""
@@ -1494,14 +1656,14 @@ class GTTCCoordinator(DataUpdateCoordinator):
             target_high=high,
         )
         self.target_low, self.target_high = low, high
-        if self.hvac_mode == HVACMode.HEAT_COOL:
-            await self._set_thermostat_range(low, high)
-            self._last_thermostat_range = (low, high)
         self._log_action(ACTION_REASON_OVERRIDE, low, high)
+        if self.hvac_mode == HVACMode.HEAT_COOL and not self._are_windows_open():
+            async with self._cycle_lock:
+                await self._update_heat_cool(self.zone_manager.active_zone)
         await self.async_save()
         self.async_set_updated_data(self._build_state_dict())
 
-    async def _set_thermostat_range(self, low: float, high: float) -> None:
+    async def _set_thermostat_range(self, low: float, high: float) -> bool:
         """Write both heat/cool setpoints, widening before narrowing.
 
         The thermostat applies the two setpoints one after the other and keeps
@@ -1513,7 +1675,7 @@ class GTTCCoordinator(DataUpdateCoordinator):
         """
         if not self._available:
             _LOGGER.warning("Thermostat %s is not available", self.thermostat_entity)
-            return
+            return False
         low, high = round(low, 1), round(high, 1)
         steps: list[tuple[float, float]] = []
         prev = self._known_thermostat_range or self._read_thermostat_range()
@@ -1546,7 +1708,9 @@ class GTTCCoordinator(DataUpdateCoordinator):
                     step_high,
                     err,
                 )
-                return
+                self._known_thermostat_range = prev
+                return False
+        return True
 
     def _update_warm_zone(self, cool_goal, heat_goal, active_zone):
         """The zone to cool against instead of the active one, or None.
@@ -1651,6 +1815,60 @@ class GTTCCoordinator(DataUpdateCoordinator):
             return True, hot
         return False, None
 
+    async def _rewrite_lost_setpoint(self) -> None:
+        """Write the setpoint again when the wall never took it.
+
+        A Z-Wave write can be accepted by Home Assistant and still not reach
+        the thermostat. A number somebody dialled becomes a hold instead (see
+        _handle_thermostat_state_event), so what is left here is a lost write.
+        """
+        now = datetime.now(timezone.utc)
+        override = self.manual_override
+        reported, wanted = self._read_thermostat_setpoint(), self._last_thermostat_temp
+        if (
+            reported is None
+            or wanted is None
+            or abs(reported - wanted) < PHYSICAL_CHANGE_THRESHOLD
+            or self.hvac_mode not in (HVACMode.HEAT, HVACMode.COOL)
+            or (override and not override.is_expired and override.is_physical)
+        ):
+            self._setpoint_mismatch_since = None
+            return
+        if self._setpoint_mismatch_since is None:
+            self._setpoint_mismatch_since = now
+            return
+        if now - self._setpoint_mismatch_since < SETPOINT_MISMATCH_GRACE:
+            return
+        if (
+            self._setpoint_rewrite_at is not None
+            and now - self._setpoint_rewrite_at < RANGE_REWRITE_INTERVAL
+        ):
+            return
+        _LOGGER.warning(
+            "Thermostat reports %.1f° but GTTC wrote %.1f° — writing again", reported, wanted
+        )
+        self._setpoint_rewrite_at = now
+        self._setpoint_mismatch_since = None
+        await self._set_thermostat_temp(wanted)
+
+    def _note_base_temp(self, reason: str | None, goal: float | None) -> None:
+        """Remember the heat goal to fall back on when no schedule entry applies.
+
+        A hold counts only with the schedule off, where setting the dial is
+        how the temperature is chosen. A vacation setback never counts: it
+        used to stay on as the goal after the trip.
+        """
+        if goal is None or self.season == SEASON_COOLING:
+            return
+        override = self.manual_override
+        held = override is not None and not override.is_expired
+        away = self.vacation_mode is not None and self.vacation_mode.is_active
+        if held:
+            if not self.schedule_enabled:
+                self._base_temp = goal
+        elif not away and reason not in (ACTION_REASON_FALLBACK, ACTION_REASON_VACATION):
+            self._base_temp = goal
+
     async def _update_heat_cool(self, active_zone) -> None:
         """One control cycle in heat/cool: compute both ends and write the band."""
         now = datetime.now(timezone.utc)
@@ -1724,8 +1942,8 @@ class GTTCCoordinator(DataUpdateCoordinator):
             elif warm is not None:
                 reason = ACTION_REASON_WARM_ZONE
 
-        t_low = self._calculate_thermostat_target(low, active_zone)
-        t_high = self._calculate_thermostat_target(high, warm or active_zone)
+        t_low = self._calculate_thermostat_target(low, active_zone, cooling=False)
+        t_high = self._calculate_thermostat_target(high, warm or active_zone, cooling=True)
         if locked:
             t_high = max(t_high, min(self.get_thermostat_max_temp(), COOL_LOCKOUT_PARK))
             if cur is not None and cur > cool_goal:
@@ -1734,7 +1952,9 @@ class GTTCCoordinator(DataUpdateCoordinator):
         # Keep the thermostat's own minimum gap by lowering the heat end —
         # measured against the cool GOAL, so the heat end does not jump each
         # time fan pre-cool or the lockout raises what is written above it
-        t_cool_goal = self._calculate_thermostat_target(cool_goal, warm or active_zone)
+        t_cool_goal = self._calculate_thermostat_target(
+            cool_goal, warm or active_zone, cooling=True
+        )
         if t_cool_goal - t_low < gap:
             shift = t_low - (t_cool_goal - gap)
             self._gap_adjusted_from = round(low, 1)
@@ -1769,10 +1989,10 @@ class GTTCCoordinator(DataUpdateCoordinator):
             or abs(t_low - last[0]) >= TEMP_HYSTERESIS
             or abs(t_high - last[1]) >= TEMP_HYSTERESIS
         ):
-            if last is not None and t_low > last[0]:
-                self._last_heat_raise_at = datetime.now(timezone.utc)
-            await self._set_thermostat_range(t_low, t_high)
-            self._last_thermostat_range = (t_low, t_high)
+            if await self._set_thermostat_range(t_low, t_high):
+                self._last_thermostat_range = (t_low, t_high)
+                if last is not None and t_low > last[0]:
+                    self._last_heat_raise_at = datetime.now(timezone.utc)
             self._range_mismatch_since = None
             return
 
@@ -1782,7 +2002,11 @@ class GTTCCoordinator(DataUpdateCoordinator):
             abs(reported[0] - last[0]) >= PHYSICAL_CHANGE_THRESHOLD
             or abs(reported[1] - last[1]) >= PHYSICAL_CHANGE_THRESHOLD
         )
-        if not mismatch or self._within_range_settle() or override is not None:
+        if (
+            not mismatch
+            or self._within_range_settle()
+            or (override is not None and override.is_physical)
+        ):
             self._range_mismatch_since = None
             return
         if self._range_mismatch_since is None:
@@ -1803,14 +2027,19 @@ class GTTCCoordinator(DataUpdateCoordinator):
         self._range_mismatch_since = None
         await self._set_thermostat_range(*last)
 
-    async def _set_thermostat_temp(self, temperature: float) -> None:
-        """Set the real thermostat's target temperature."""
+    async def _set_thermostat_temp(self, temperature: float) -> bool:
+        """Set the real thermostat's target temperature. False if it was not sent.
+
+        Callers record the value as written only on True, so a write that
+        failed is tried again next cycle instead of being taken as done.
+        """
         if not self._available:
             _LOGGER.warning("Thermostat %s is not available", self.thermostat_entity)
-            return
+            return False
 
         # Mark this as our own write before the call so the resulting state
         # change isn't mistaken for someone changing the wall unit.
+        known = self._known_thermostat_setpoint
         self._note_own_write(temperature)
 
         try:
@@ -1830,9 +2059,14 @@ class GTTCCoordinator(DataUpdateCoordinator):
                 temperature,
                 err,
             )
+            # The wall still holds the old number; its next report of it is
+            # not somebody turning the dial back
+            self._known_thermostat_setpoint = known
+            return False
+        return True
 
-    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
-        """Set the real thermostat's HVAC mode."""
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> bool:
+        """Set the real thermostat's HVAC mode. False if it did not take."""
         # The mode's stored setpoint is about to be reported back — make sure
         # it isn't taken for someone changing the wall unit.
         self._mode_changed_at = datetime.now(timezone.utc)
@@ -1856,22 +2090,19 @@ class GTTCCoordinator(DataUpdateCoordinator):
             self._known_thermostat_range = None
         except Exception as err:
             _LOGGER.error("Failed to set HVAC mode to %s: %s", hvac_mode, err)
+            return False
+        self._season_mode_pending = False
+        return True
 
     async def async_set_active_zone(self, zone_id: str) -> None:
         """Change the active target zone."""
         if self.zone_manager.set_active_zone(zone_id):
-            await self.async_save()
-            self.async_set_updated_data(self._build_state_dict())
+            await self.async_apply()
 
     async def async_cancel_override(self) -> None:
         """Cancel the manual override and resume automation."""
         self.manual_override = None
-        await self.async_save()
-        self.async_set_updated_data(self._build_state_dict())
-
-    def cancel_override(self) -> None:
-        """Cancel the manual override (sync version)."""
-        self.manual_override = None
+        await self.async_apply()
 
     async def async_set_schedule_enabled(self, enabled: bool) -> None:
         """Toggle schedule on/off and persist."""
@@ -1879,19 +2110,25 @@ class GTTCCoordinator(DataUpdateCoordinator):
         self.scheduler.enabled = enabled
         if not enabled:
             self.scheduler.deactivate_preset()
-        await self.async_save()
-        self.async_set_updated_data(self._build_state_dict())
-
-    def set_schedule_enabled(self, enabled: bool) -> None:
-        """Toggle schedule on/off (sync version)."""
-        self.schedule_enabled = enabled
-        self.scheduler.enabled = enabled
-        if not enabled:
-            self.scheduler.deactivate_preset()
+        await self.async_apply()
 
     # ------------------------------------------------------------------
     # Live configuration updates
     # ------------------------------------------------------------------
+
+    def store_entry_data(self, updates: dict, *, reload: bool) -> None:
+        """Write settings to the config entry.
+
+        Changing the entry normally reloads the integration, which drops every
+        GTTC entity for a moment. Settings already live here do not need that.
+        """
+        data = {**self.config_entry.data, **updates}
+        self._live_entry_data = None if reload else data
+        self.hass.config_entries.async_update_entry(self.config_entry, data=data)
+
+    def entry_is_live(self, data) -> bool:
+        """True when this entry data is what the coordinator is already using."""
+        return self._live_entry_data is not None and dict(data) == self._live_entry_data
 
     async def async_update_config(self, updates: dict) -> None:
         """Apply a partial configuration dict to live coordinator state.
@@ -1924,9 +2161,10 @@ class GTTCCoordinator(DataUpdateCoordinator):
                 setattr(self, key, float(updates[key]))
         if "rooms" in updates:
             self.rooms = [dict(r) for r in updates["rooms"]]
+        if "notify_service" in updates:
+            self.notify_service = updates["notify_service"] or ""
 
-        await self.async_save()
-        self.async_set_updated_data(self._build_state_dict())
+        await self.async_apply()
 
     # ------------------------------------------------------------------
     # Season management
@@ -2146,51 +2384,60 @@ class GTTCCoordinator(DataUpdateCoordinator):
             )
             return
 
-        old_season = self.season
-        self.season = season
-        if old_season != season:
-            if season == SEASON_HEAT_COOL:
-                now = datetime.now(timezone.utc)
-                self._last_heat_call = now
-                self._last_cool_call = now
-            if old_season == SEASON_HEAT_COOL:
-                self.target_low = self.target_high = None
-                self.cool_locked_out = False
-                self._gap_adjusted_from = None
-                self._last_thermostat_range = None
-                self._known_thermostat_range = None
-                await self._fan_release()
+        # Wait out a cycle already running: it must not write one season's
+        # setpoint into the other's mode
+        async with self._cycle_lock:
+            old_season = self.season
+            self.season = season
+            if old_season != season:
+                if season == SEASON_HEAT_COOL:
+                    now = datetime.now(timezone.utc)
+                    self._last_heat_call = now
+                    self._last_cool_call = now
+                if old_season == SEASON_HEAT_COOL:
+                    self.target_low = self.target_high = None
+                    self.cool_locked_out = False
+                    self._gap_adjusted_from = None
+                    self._last_thermostat_range = None
+                    self._known_thermostat_range = None
+                    await self._fan_release()
 
-        # Clear recommendation tracking — the user just made a deliberate call
-        self._cooling_conditions_since = None
-        self._heating_conditions_since = None
+            # Clear recommendation tracking — the user just made a deliberate call
+            self._cooling_conditions_since = None
+            self._heating_conditions_since = None
 
-        if old_season != season:
-            _LOGGER.info(
-                "Season switched %s → %s — applying HVAC mode immediately",
-                old_season,
-                season,
-            )
-            # A hold or boost stores an absolute temperature chosen for the old
-            # season: a Max Cool 70° carried into heat season heats to 70°.
-            if self.manual_override is not None:
+            if old_season != season:
                 _LOGGER.info(
-                    "Cancelling %.1f° %s hold — it was set for %s season",
-                    self.manual_override.target_temp,
-                    self.manual_override.source,
+                    "Season switched %s → %s — applying HVAC mode immediately",
                     old_season,
+                    season,
                 )
-                self.manual_override = None
-            if apply_hvac:
-                await self._apply_season_hvac_mode()
-            else:
-                # The wall already changed mode; still push the new season's
-                # setpoint instead of the mode's stored one.
-                self._last_thermostat_temp = None
+                # A hold or boost stores an absolute temperature chosen for the old
+                # season: a Max Cool 70° carried into heat season heats to 70°.
+                if self.manual_override is not None:
+                    _LOGGER.info(
+                        "Cancelling %.1f° %s hold — it was set for %s season",
+                        self.manual_override.target_temp,
+                        self.manual_override.source,
+                        old_season,
+                    )
+                    self.manual_override = None
+                if apply_hvac:
+                    await self._apply_season_hvac_mode()
+                else:
+                    # The wall already changed mode; still push the new season's
+                    # setpoint instead of the mode's stored one.
+                    self._last_thermostat_temp = None
 
-        await self.async_save()
         # Full recalculation so the target temperature also updates immediately
-        await self.async_request_refresh()
+        await self.async_apply()
+
+    # The season changed but the thermostat has not been put in its mode yet
+    _season_mode_pending = False
+
+    async def _send_season_mode(self, mode: HVACMode) -> None:
+        if await self.async_set_hvac_mode(mode) is False:
+            self._season_mode_pending = True
 
     async def _apply_season_hvac_mode(self) -> None:
         """Switch the real thermostat's HVAC mode to match the current season.
@@ -2199,10 +2446,10 @@ class GTTCCoordinator(DataUpdateCoordinator):
         target mode is supported.  Falls back gracefully with a warning when
         the thermostat doesn't advertise the needed mode.
         """
+        self._season_mode_pending = False
         if not self._available:
-            _LOGGER.debug(
-                "Thermostat unavailable — deferring HVAC mode switch to next update"
-            )
+            _LOGGER.info("Thermostat unavailable — HVAC mode will follow when it returns")
+            self._season_mode_pending = True
             return
 
         if self.hvac_mode in (HVACMode.OFF, None):
@@ -2215,7 +2462,7 @@ class GTTCCoordinator(DataUpdateCoordinator):
 
         if self.season == SEASON_COOLING:
             if HVACMode.COOL in supported:
-                await self.async_set_hvac_mode(HVACMode.COOL)
+                await self._send_season_mode(HVACMode.COOL)
                 _LOGGER.info("HVAC mode → cool (cooling season)")
             else:
                 _LOGGER.warning(
@@ -2225,7 +2472,7 @@ class GTTCCoordinator(DataUpdateCoordinator):
                 )
         elif self.season == SEASON_HEAT_COOL:
             if HVACMode.HEAT_COOL in supported:
-                await self.async_set_hvac_mode(HVACMode.HEAT_COOL)
+                await self._send_season_mode(HVACMode.HEAT_COOL)
                 _LOGGER.info("HVAC mode → heat_cool (heat/cool season)")
             else:
                 _LOGGER.warning(
@@ -2234,10 +2481,10 @@ class GTTCCoordinator(DataUpdateCoordinator):
                 )
         else:  # SEASON_HEATING
             if HVACMode.HEAT in supported:
-                await self.async_set_hvac_mode(HVACMode.HEAT)
+                await self._send_season_mode(HVACMode.HEAT)
                 _LOGGER.info("HVAC mode → heat (heating season)")
             elif HVACMode.HEAT_COOL in supported:
-                await self.async_set_hvac_mode(HVACMode.HEAT_COOL)
+                await self._send_season_mode(HVACMode.HEAT_COOL)
                 _LOGGER.info("HVAC mode → heat_cool (heating season, heat not available)")
             else:
                 _LOGGER.warning(
@@ -2333,14 +2580,15 @@ class GTTCCoordinator(DataUpdateCoordinator):
         label: str = "Vacation",
     ) -> None:
         """Activate vacation mode with a return date."""
+        if self._base_temp is None and self.vacation_mode is None:
+            self._base_temp = self.target_temp if self.season != SEASON_COOLING else None
         self.vacation_mode = VacationMode(
             setback_temp=setback_temp,
             start_dt=start_dt,
             end_dt=end_dt,
             label=label,
         )
-        await self.async_save()
-        self.async_set_updated_data(self._build_state_dict())
+        await self.async_apply()
         _LOGGER.info(
             "Vacation mode set: %.1f° from %s to %s",
             setback_temp, start_dt, end_dt,
@@ -2349,8 +2597,7 @@ class GTTCCoordinator(DataUpdateCoordinator):
     async def async_clear_vacation(self) -> None:
         """Cancel vacation mode immediately."""
         self.vacation_mode = None
-        await self.async_save()
-        self.async_set_updated_data(self._build_state_dict())
+        await self.async_apply()
         _LOGGER.info("Vacation mode cleared")
 
     # ------------------------------------------------------------------
@@ -2380,8 +2627,8 @@ class GTTCCoordinator(DataUpdateCoordinator):
             duration_minutes=cfg["minutes"],
             zone_id=self.zone_manager.active_zone_id,
         )
-        await self._set_thermostat_temp(target)
-        self._last_thermostat_temp = target
+        self._log_action(ACTION_REASON_OVERRIDE, target)
+        await self._write_hold(target)
         await self.async_save()
         self.async_set_updated_data(self._build_state_dict())
         _LOGGER.info(
@@ -2468,6 +2715,12 @@ class GTTCCoordinator(DataUpdateCoordinator):
     async def _update_runtime_tracking(self) -> None:
         """Accumulate daily HVAC runtime and detect heating failures."""
         now = datetime.now(timezone.utc)
+        # Minutes since the last cycle: a tap runs extra ones, so counting half
+        # a minute for each would overstate the day
+        tick = 0.5
+        if self._last_tick_at is not None:
+            tick = min(max((now - self._last_tick_at).total_seconds() / 60, 0.0), MAX_TICK_MIN)
+        self._last_tick_at = now
         # Local calendar day — a UTC day rolled the runtime over at 8 pm
         today = now.astimezone().strftime("%Y-%m-%d")
 
@@ -2482,23 +2735,17 @@ class GTTCCoordinator(DataUpdateCoordinator):
             self._today_outdoor_n = 0
 
         if self._outdoor_temp is not None:
-            self._today_outdoor_sum += self._outdoor_temp
-            self._today_outdoor_n += 1
+            self._today_outdoor_sum += self._outdoor_temp * tick / 0.5
+            self._today_outdoor_n += tick / 0.5
 
         is_heating = self.hvac_action in (HVACAction.HEATING,)
         is_cooling = self.hvac_action in (HVACAction.COOLING,)
         is_active = is_heating or is_cooling
 
-        # Accumulate runtime (30s update cycle → 0.5 min per cycle)
         if is_heating:
-            self._today_heating_min += 0.5
+            self._today_heating_min += tick
         elif is_cooling:
-            self._today_cooling_min += 0.5
-
-        # Save every ten minutes so a restart loses at most that much
-        if self._last_runtime_save is None or now - self._last_runtime_save >= timedelta(minutes=10):
-            self._last_runtime_save = now
-            await self.async_save()
+            self._today_cooling_min += tick
 
         # Track start of HVAC run for failure detection — against the
         # thermostat's own reading, the one its setpoint is judged by
@@ -2559,7 +2806,7 @@ class GTTCCoordinator(DataUpdateCoordinator):
             heat = float(tr.get("heating_min") or 0)
             cool = float(tr.get("cooling_min") or 0)
             osum = float(tr.get("outdoor_sum") or 0)
-            on = int(tr.get("outdoor_n") or 0)
+            on = float(tr.get("outdoor_n") or 0)
         except (TypeError, ValueError):
             return
         self._today_heating_min, self._today_cooling_min = heat, cool
@@ -2596,18 +2843,37 @@ class GTTCCoordinator(DataUpdateCoordinator):
     async def _notify_heating_failure(
         self, run_minutes: float, temp_change: float
     ) -> None:
-        """Send a heating-failure notification to Brian only."""
+        """Say the heat may be failing.
+
+        Goes to the configured notify service. With none set, or one that no
+        longer exists (a phone re-registers under a new name), it goes to Home
+        Assistant's own notifications instead of nowhere.
+        """
+        title = "⚠️ GTTC: Heating May Be Failing"
+        message = (
+            f"Heating has run for {run_minutes:.0f} min but the temperature "
+            f"has only changed {temp_change:+.1f}°F. "
+            "Check filters, vents, or the furnace."
+        )
+        service = self.notify_service.removeprefix("notify.")
         try:
+            if service and self.hass.services.has_service("notify", service):
+                await self.hass.services.async_call(
+                    "notify", service, {"title": title, "message": message}, blocking=False
+                )
+                return
+            if service:
+                _LOGGER.warning(
+                    "Notify service notify.%s does not exist; using a persistent notification",
+                    service,
+                )
             await self.hass.services.async_call(
-                "notify",
-                BRIAN_NOTIFY_SERVICE,
+                "persistent_notification",
+                "create",
                 {
-                    "title": "⚠️ GTTC: Heating May Be Failing",
-                    "message": (
-                        f"Heating has run for {run_minutes:.0f} min but the temperature "
-                        f"has only changed {temp_change:+.1f}°F. "
-                        "Check filters, vents, or the furnace."
-                    ),
+                    "title": title,
+                    "message": message,
+                    "notification_id": "gttc_heating_failure",
                 },
                 blocking=False,
             )

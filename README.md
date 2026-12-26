@@ -6,7 +6,7 @@ A zone-aware thermostat integration for Home Assistant (HACS). GTTC steers your 
 
 - **Zone-Based Control** — Group temperature sensors by floor/room, average their readings, and target a specific zone per schedule block. The wall setpoint is offset so the *zone* reaches the goal; the offset is smoothed (the wall reports whole degrees) and saved across restarts.
 - **Scheduling** — Plans (Home, Away, Sleep, plus your own), weekday/weekend or per-day, overnight blocks as one block, import/export as JSON, undo/redo
-- **Holds** — Any change you make, on a dashboard or at the wall, holds for a configurable period (default 2 hours, 15–480 min) and then the plan resumes. A hold never rewrites the plan.
+- **Holds** — Any change you make, on a dashboard or at the wall, holds for a configurable period (default 2 hours, 15–480 min) and then the plan resumes. A hold never rewrites the plan. A hold set in GTTC is a goal for the watched room, corrected for the wall reading the same way the plan is; a cooling hold is never written warmer than asked, and one dialled on the wall is left as dialled.
 - **Seasons** — Heat, Cool, or Heat/Cool (both at once), with an optional demand-based automatic switch
 - **Heat-pump friendly** — A rise in the heat setpoint is stepped in 0.5° at a time, at most every 10 minutes, starting from the room's own reading, so the compressor carries it rather than the electric strips. Holds and boosts skip the ramp. Boosts are small (+2° / +1°).
 - **Quiet restarts** — After a restart nothing is written until the watched zone has a reading (or a saved offset to steer by), so the wall does not see the bare goal and then the offset goal seconds later.
