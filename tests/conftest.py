@@ -22,6 +22,10 @@ sys.modules["homeassistant.helpers.update_coordinator"] = ha.helpers.update_coor
 sys.modules["homeassistant.helpers.entity_platform"] = ha.helpers.entity_platform
 sys.modules["homeassistant.helpers.config_validation"] = ha.helpers.config_validation
 sys.modules["homeassistant.config_entries"] = ha.config_entries
+for _name in ("sensor", "binary_sensor"):
+    sys.modules[f"homeassistant.components.{_name}"] = getattr(ha.components, _name)
+for _name in ("selector", "area_registry", "entity_registry", "device_registry"):
+    sys.modules[f"homeassistant.helpers.{_name}"] = getattr(ha.helpers, _name)
 
 # Provide the classes/values that GTTC imports at module level
 
@@ -58,3 +62,35 @@ ha.helpers.update_coordinator.DataUpdateCoordinator = type(
 )
 ha.helpers.update_coordinator.UpdateFailed = Exception
 ha.helpers.config_validation.string = str
+
+
+# The setup and options screens subclass these, so they must be real classes
+class _Flow:
+    def __init_subclass__(cls, **kwargs):  # ConfigFlow takes domain=
+        super().__init_subclass__()
+
+    def async_show_form(self, **kw):
+        return {"type": "form", **kw}
+
+    def async_create_entry(self, **kw):
+        return {"type": "create_entry", **kw}
+
+    def async_abort(self, *, reason):
+        return {"type": "abort", "reason": reason}
+
+    def add_suggested_values_to_schema(self, schema, values):
+        self.suggested = dict(values)
+        return schema
+
+
+class _ServiceValidationError(Exception):
+    pass
+
+
+ha.config_entries.ConfigFlow = type("ConfigFlow", (_Flow,), {})
+ha.config_entries.OptionsFlow = type("OptionsFlow", (_Flow,), {})
+ha.exceptions.ServiceValidationError = _ServiceValidationError
+
+# Leave WebSocket handlers as the plain functions they decorate
+ha.components.websocket_api.websocket_command = lambda schema: lambda func: func
+ha.components.websocket_api.async_response = lambda func: func
