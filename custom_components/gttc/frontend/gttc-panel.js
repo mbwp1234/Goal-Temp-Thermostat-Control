@@ -305,7 +305,7 @@ class GttcPanel extends HTMLElement {
       this._histErr = failed;
       if (failed) this._histNextAt = Date.now() + 60000;
       this._histLoading = null;
-      if (this._activeMainTab === "history") this._repaint();
+      if (this._charts()) this._repaint();
     });
     return this._histLoading;
   }
@@ -332,18 +332,15 @@ class GttcPanel extends HTMLElement {
   _render() {
     if (!this._schedule) return;
     const tab = this._activeMainTab;
+    const TITLE = { now: "Now", schedule: "Schedule", history: "History", settings: "Settings" };
+    // A repaint rebuilds an open sheet: keep its place, and don't slide it in twice.
+    const was = this.shadowRoot.querySelector(".sk-sheet");
+    const keep = was ? { k: was.dataset.sheet, y: was.scrollTop } : null;
+    this._toneCache = null;
     this.shadowRoot.innerHTML = `
       <style>${this._styles()}</style>
       <div class="panel">
-        <header class="header">
-          <div class="header-left">
-            <div class="hd-eyebrow">${esc(this._headerEyebrow())}</div>
-            <h1>Climate</h1>
-          </div>
-          <div class="header-right">
-            ${this._liveChip()}
-          </div>
-        </header>
+        <header class="sk-hd"><div class="sk-sm">Climate</div><h1>${TITLE[tab] || "Now"}</h1></header>
 
         <div class="content">
           ${tab === "now" ? this._renderNowTab()
@@ -352,6 +349,7 @@ class GttcPanel extends HTMLElement {
             : this._renderSettingsTab()}
         </div>
 
+        ${tab === "now" ? this._renderRoomSheet() : ""}
         ${this._showPresetModal ? this._renderPresetModal() : ""}
         ${this._showExportModal ? this._renderExportModal() : ""}
         ${this._showImportModal ? this._renderImportModal() : ""}
@@ -359,18 +357,13 @@ class GttcPanel extends HTMLElement {
         ${this._toast ? this._renderToast() : ""}
       </div>
     `;
+    const sheet = this.shadowRoot.querySelector(".sk-sheet");
+    if (sheet && keep && keep.k === sheet.dataset.sheet) sheet.scrollTop = keep.y;
+    else if (sheet) { sheet.classList.add("in"); sheet.previousElementSibling?.classList.add("in"); }
     this._attachListeners();
     this._houseBar();
     this._openRoom();
     this._nowFrame();
-  }
-
-  _headerEyebrow() {
-    const s = this._schedule;
-    const plan = s.active_preset ? (s.preset_labels?.[s.active_preset] || s.active_preset) : "Base schedule";
-    const LABEL = { heating: "Heat", cooling: "Cool", heat_cool: "Heat · Cool" };
-    const season = this._diagData ? LABEL[this._season()] : null;
-    return season ? `${plan} · ${season}` : plan;
   }
 
   // ── Schedule mode toggle ──────────────────────────────────────────────────
@@ -398,51 +391,6 @@ class GttcPanel extends HTMLElement {
   }
 
   // ── Timeline blocks ───────────────────────────────────────────────────────
-
-  _renderTimelineBlocks(entries, day) {
-    if (!entries || entries.length === 0) return "";
-    const s = this._schedule;
-    return entries.map((entry, i) => {
-      let startMin = timeToMinutes(entry.time_start);
-      let endMin = timeToMinutes(entry.time_end);
-      if (/:59$/.test(entry.time_end)) endMin += 1;
-      // A block that runs past midnight is also the start of this day's list
-      // (the list is read circularly), so draw its morning piece too.
-      const morning = endMin > 0 && endMin < startMin ? endMin : 0;
-      if (endMin <= startMin) endMin = 1440;
-      const leftPct = (startMin / 1440) * 100;
-      const widthPct = ((endMin - startMin) / 1440) * 100;
-      const cooling = this._isCooling();
-      const band = this._isHeatCool() ? this._seasonBand(entry) : null;
-      const temp = this._seasonTemp(entry);
-      const other = band ? null : this._otherSeasonTemp(entry);
-      const clamp = this._clampNote(entry);
-      const color = band
-        ? `linear-gradient(90deg, ${tempColor(band.low, s.temp_min, s.temp_max)}, ${tempColor(band.high, s.temp_min, s.temp_max)})`
-        : temp != null ? tempColor(temp, s.temp_min, s.temp_max) : "var(--divider)";
-      const textColor = band ? tempInk((band.low + band.high) / 2, s.temp_min, s.temp_max)
-        : temp != null ? tempInk(temp, s.temp_min, s.temp_max) : "var(--primary-text)";
-      const zoneLabel = entry.zone_id ? ` [${esc(this._getZoneName(entry.zone_id))}]` : "";
-      const extraBadges = [
-        clamp ? `<span class="block-badge clamp-badge" title="${clamp.text}">⚠</span>` : "",
-        other != null ? `<span class="block-badge ${cooling ? "heat-badge" : "cool-badge"}">${cooling ? "▲" : "▼"}${other}°</span>` : "",
-        entry.away_temp != null && !cooling && !band ? `<span class="block-badge away-badge">away ${entry.away_temp}°</span>` : "",
-        band && band.moved != null ? `<span class="block-badge gap-badge" title="Heat lowered from ${band.moved}° to keep the thermostat's ${this._minGap()}° gap">gap</span>` : "",
-      ].filter(Boolean).join("");
-      const tempText = band
-        ? `${this._fmtBand(band)}${this._seasonTempIsFallback(entry) ? "*" : ""}`
-        : `${this._fmtTemp(temp)}${this._seasonTempIsFallback(entry) ? "*" : ""}`;
-      return (morning ? `<div class="timeline-block compact" style="left:0;width:${(morning / 1440) * 100}%;background:${color}"
-             data-day="${day}" data-index="${i}" title="${formatTime12(entry.time_start)} - ${formatTime12(entry.time_end)}"></div>` : "") + `
-        <div class="timeline-block compact"
-             style="left:${leftPct}%;width:${widthPct}%;background:${color};color:${textColor}"
-             data-day="${day}" data-index="${i}"
-             title="${formatTime12(entry.time_start)} - ${formatTime12(entry.time_end)}: heat ${entry.target_temp}°F / cool ${entry.cooling_temp != null ? entry.cooling_temp + "°F" : "default"}${entry.away_temp != null ? ` / away ${entry.away_temp}°F` : ""}${zoneLabel}${clamp ? ` — ${clamp.text}` : ""}">
-          <span class="block-temp">${tempText}${extraBadges}</span>
-        </div>
-      `;
-    }).join("");
-  }
 
   // ── Season ────────────────────────────────────────────────────────────────
   // Every schedule entry carries two numbers: target_temp (heating) and
@@ -496,11 +444,6 @@ class GttcPanel extends HTMLElement {
   // True when a cooling-season number is the global fallback, not the entry's own.
   _seasonTempIsFallback(entry) {
     return (this._isCooling() || this._isHeatCool()) && entry && entry.cooling_temp == null;
-  }
-
-  _otherSeasonTemp(entry) {
-    if (!entry) return null;
-    return this._isCooling() ? entry.target_temp : entry.cooling_temp;
   }
 
   _fmtTemp(v) {
@@ -565,26 +508,26 @@ class GttcPanel extends HTMLElement {
     let title, body;
 
     if (mode === "create") {
-      title = "Create Custom Preset";
+      title = "New plan";
       body = `
         <div class="form-row">
-          <label>Preset Name</label>
+          <label>Name</label>
           <input type="text" id="presetNameInput" placeholder="e.g. Vacation, Evening Routine" required maxlength="40">
         </div>
       `;
     } else if (mode === "rename") {
       const currentLabel = s.presets[target] ? s.presets[target].label : "";
-      title = "Rename Preset";
+      title = "Rename plan";
       body = `
         <div class="form-row">
-          <label>New Name</label>
+          <label>Name</label>
           <input type="text" id="presetNameInput" value="${esc(currentLabel)}" required maxlength="40">
         </div>
       `;
     } else {
       const label = s.presets[target] ? s.presets[target].label : target;
-      title = "Delete Preset";
-      body = `<p>Are you sure you want to delete the preset <strong>"${esc(label)}"</strong>? This cannot be undone.</p>`;
+      title = "Delete plan";
+      body = `<p><strong>${esc(label)}</strong> will be gone for good.</p>`;
     }
 
     return `
@@ -609,12 +552,11 @@ class GttcPanel extends HTMLElement {
     return `
       <div class="modal-overlay" id="exportModalOverlay">
         <div class="modal modal-wide">
-          <h3>Export Schedule</h3>
-          <p class="modal-hint">Copy this JSON to save or share your schedule.</p>
-          <textarea class="export-textarea" id="exportTextarea" readonly>${esc(this._exportData)}</textarea>
+          <h3>Export</h3>
+          <textarea class="export-textarea" id="exportTextarea" aria-label="Schedule data" readonly>${esc(this._exportData)}</textarea>
           <div class="form-actions">
             <button type="button" class="btn btn-cancel" id="cancelExport">Close</button>
-            <button type="button" class="btn btn-save" id="copyExport">Copy to Clipboard</button>
+            <button type="button" class="btn btn-save" id="copyExport">Copy</button>
           </div>
         </div>
       </div>
@@ -627,9 +569,9 @@ class GttcPanel extends HTMLElement {
     return `
       <div class="modal-overlay" id="importModalOverlay">
         <div class="modal modal-wide">
-          <h3>Import Schedule</h3>
-          <p class="modal-hint">Paste exported JSON below to import a schedule. This will merge with existing presets.</p>
-          <textarea class="export-textarea" id="importTextarea" placeholder="Paste JSON here..."></textarea>
+          <h3>Import</h3>
+          <p class="modal-hint">Plans are added to the ones you have</p>
+          <textarea class="export-textarea" id="importTextarea" aria-label="Exported schedule" placeholder="Paste an export"></textarea>
           <div id="importError" class="conflict-warning" style="display:none"></div>
           <div class="form-actions">
             <button type="button" class="btn btn-cancel" id="cancelImport">Cancel</button>
@@ -691,7 +633,8 @@ class GttcPanel extends HTMLElement {
     this._attachNowListeners();
     if (this._activeMainTab === "settings") this._attachSettingsSheetListeners();
     if (this._activeMainTab === "schedule") this._attachScheduleTabListeners();
-    if (this._activeMainTab === "history") this._attachScrubListeners();
+    if (this._charts()) this._attachScrubListeners();
+    if (this._activeMainTab === "history") root.querySelectorAll(".hs-pair [data-info]").forEach(b => b.addEventListener("click", () => this._moreInfo(b.dataset.info)));
     root.querySelectorAll("[data-hview]").forEach(b => b.addEventListener("click", () => {
       this._scrubSel = null;
       this._histView = b.dataset.hview;
@@ -699,7 +642,7 @@ class GttcPanel extends HTMLElement {
     }));
 
     // Timeline block clicks (edit)
-    root.querySelectorAll(".timeline-block").forEach(block => {
+    root.querySelectorAll("[data-tl]").forEach(block => {
       block.addEventListener("click", (e) => {
         e.stopPropagation();
         const day = block.dataset.day;
@@ -1002,27 +945,26 @@ class GttcPanel extends HTMLElement {
     return `
       <div class="modal-overlay" id="vacationModalOverlay">
         <div class="modal">
-          <h3>Set Vacation Mode</h3>
-          <p class="modal-hint">GTTC will hold a setback temperature until your return date, then resume normal scheduling.</p>
+          <h3>Vacation</h3>
           <div class="form-row">
-            <label>Setback Temperature (°F)</label>
+            <label for="vacationTemp">Hold at (°F)</label>
             <input type="number" id="vacationTemp" min="${min}" max="${max}" step="0.5" value="${away}">
           </div>
           <div class="form-row">
-            <label>Departure Date</label>
+            <label for="vacationStart">Leave</label>
             <input type="date" id="vacationStart" value="${this._dayKey()}">
           </div>
           <div class="form-row">
-            <label>Return Date</label>
+            <label for="vacationEnd">Back</label>
             <input type="date" id="vacationEnd" value="${this._dayKey(7)}">
           </div>
           <div class="form-row">
-            <label>Label (optional)</label>
+            <label for="vacationLabel">Name</label>
             <input type="text" id="vacationLabel" value="Vacation" maxlength="40">
           </div>
           <div class="form-actions">
             <button type="button" class="btn btn-cancel" id="cancelVacation">Cancel</button>
-            <button type="button" class="btn btn-save" id="confirmVacation">Set Vacation</button>
+            <button type="button" class="btn btn-save" id="confirmVacation">Start</button>
           </div>
         </div>
       </div>
@@ -1106,12 +1048,9 @@ class GttcPanel extends HTMLElement {
     }
     return `
       <div class="settings-card">
-        <div class="settings-card-title">
-          <ha-icon icon="mdi:map-marker-radius"></ha-icon> Zones
-        </div>
         <div class="settings-card-body">
           ${zones.length === 0
-            ? `<div class="settings-hint">No zones configured yet. Add a zone or discover from HA areas.</div>`
+            ? `<div class="settings-hint">No floors yet</div>`
             : `<div class="zone-list">
                 ${zones.map(z => `
                   <div class="zone-row ${z.is_active ? "zone-active" : ""}">
@@ -1131,12 +1070,12 @@ class GttcPanel extends HTMLElement {
                     </div>
                     <div class="zone-actions">
                       ${!z.is_active
-                        ? `<button class="btn btn-sm" data-zone-activate="${esc(z.id)}">Set Active</button>`
+                        ? `<button class="btn btn-sm" data-zone-activate="${esc(z.id)}">Use</button>`
                         : ""}
-                      <button class="btn btn-sm btn-icon" data-zone-edit="${esc(z.id)}" title="Edit zone">
+                      <button class="btn btn-sm btn-icon" data-zone-edit="${esc(z.id)}" title="Edit" aria-label="Edit ${esc(z.name)}">
                         <ha-icon icon="mdi:pencil"></ha-icon>
                       </button>
-                      <button class="btn btn-sm btn-icon btn-danger" data-zone-delete="${esc(z.id)}" title="Delete zone">
+                      <button class="btn btn-sm btn-icon btn-danger" data-zone-delete="${esc(z.id)}" title="Delete" aria-label="Delete ${esc(z.name)}">
                         <ha-icon icon="mdi:delete"></ha-icon>
                       </button>
                     </div>
@@ -1146,10 +1085,10 @@ class GttcPanel extends HTMLElement {
         </div>
         <div class="settings-card-footer zone-card-footer">
           <button class="btn btn-outline" id="discoverAreasBtn">
-            <ha-icon icon="mdi:magnify"></ha-icon> Discover HA Areas
+            <ha-icon icon="mdi:magnify"></ha-icon> Find areas
           </button>
           <button class="btn btn-primary" id="addZoneBtn">
-            <ha-icon icon="mdi:plus"></ha-icon> Add Zone
+            <ha-icon icon="mdi:plus"></ha-icon> Add floor
           </button>
         </div>
       </div>
@@ -1169,20 +1108,17 @@ class GttcPanel extends HTMLElement {
 
     return `
       <div class="settings-card">
-        <div class="settings-card-title">
-          <ha-icon icon="mdi:map-marker-radius"></ha-icon>
-          ${isNew ? "Add Zone" : `Edit Zone: ${esc(existing?.name)}`}
-        </div>
+        <b class="st-ft">${isNew ? "New floor" : esc(existing?.name)}</b>
         <div class="settings-card-body">
           <div class="settings-field">
-            <label>Zone name</label>
+            <label>Name</label>
             <input type="text" id="zone-form-name" value="${esc(name)}" placeholder="Living Room" />
           </div>
           <div class="settings-field">
             <label>Temperature sensors</label>
             <div class="win-sensor-list">
               ${sensors.length === 0
-                ? `<div class="win-empty">No sensors added yet.</div>`
+                ? `<div class="win-empty">None yet</div>`
                 : sensors.map(s => `
                     <div class="win-sensor-row">
                       <ha-icon icon="mdi:thermometer"></ha-icon>
@@ -1200,10 +1136,10 @@ class GttcPanel extends HTMLElement {
             </div>
           </div>
           <div class="settings-field">
-            <label>Occupancy sensors <span class="settings-hint-inline">(optional)</span></label>
+            <label>Occupancy sensors</label>
             <div class="win-sensor-list">
               ${occSensors.length === 0
-                ? `<div class="win-empty">None added.</div>`
+                ? `<div class="win-empty">None yet</div>`
                 : occSensors.map(s => `
                     <div class="win-sensor-row">
                       <ha-icon icon="mdi:motion-sensor"></ha-icon>
@@ -1221,15 +1157,14 @@ class GttcPanel extends HTMLElement {
             </div>
           </div>
           <div class="settings-field">
-            <label>Away temperature override (°F) <span class="settings-hint-inline">(optional)</span></label>
+            <label>Away heat</label>
             <input type="number" id="zone-form-away-temp" value="${esc(awayTemp)}"
-              min="32" max="100" step="0.5" placeholder="Uses global away temp if blank" />
-            <div class="settings-hint">Leave blank to use the global away temperature.</div>
+              min="32" max="100" step="0.5" placeholder="Same as house" />
           </div>
         </div>
         <div class="settings-card-footer">
           <button class="btn btn-outline" id="cancelZoneBtn">Cancel</button>
-          <button class="btn btn-primary" id="saveZoneBtn">${isNew ? "Create Zone" : "Save Changes"}</button>
+          <button class="btn btn-primary" id="saveZoneBtn">${isNew ? "Add floor" : "Save"}</button>
         </div>
       </div>
     `;
@@ -1537,15 +1472,13 @@ class GttcPanel extends HTMLElement {
   }
 
   _miniBar(blocks) {
-    const s = this._schedule;
     const ax = m => ((m - 360 + 1440) % 1440) / 1440 * 100;
+    const cool = this._isCooling();
     return blocks.map(b => {
-      const t = this._seasonTemp(b.e);
-      const col = t != null ? tempColor(t, s.temp_min, s.temp_max) : "var(--divider)";
+      const col = this._tone(this._seasonTemp(b.e), cool);
       const l = ax(b.a), w = b.len / 14.4;
-      return l + w > 100.01
-        ? `<i style="left:${l}%;width:${100 - l}%;background:${col}"></i><i style="left:0;width:${w - (100 - l)}%;background:${col}"></i>`
-        : `<i style="left:${l}%;width:${w}%;background:${col}"></i>`;
+      return (l + w > 100.01 ? [[l, 100 - l], [0, w - (100 - l)]] : [[l, w]])
+        .map(([x, n]) => `<i style="left:${x}%;width:${n}%;background:${col}"></i>`).join("");
     }).join("");
   }
 
@@ -1739,11 +1672,10 @@ class GttcPanel extends HTMLElement {
     const d = this._settingsData;
     const sensors = d.window_sensors || [];
     return `
-      <p class="set-lede">Changes in this section apply immediately.</p>
       <div class="set-row">
         <div class="set-text">
-          <label for="winManualChk">Pause HVAC by hand</label>
-          <div class="settings-hint">Parks the thermostat as if a window were open, until you switch it back.</div>
+          <label for="winManualChk">Pause now</label>
+          <div class="settings-hint">Off until you switch it back</div>
         </div>
         <div class="set-control">
           <label class="toggle-switch">
@@ -1754,16 +1686,15 @@ class GttcPanel extends HTMLElement {
       </div>
       <div class="set-row set-row-stack">
         <div class="set-text">
-          <label for="winSensorInput">Window and door sensors</label>
-          <div class="settings-hint">Any one open pauses heating and cooling.</div>
+          <label for="winSensorInput">Sensors</label>
+          <div class="settings-hint">Any one open pauses heat and AC</div>
         </div>
         <div class="win-sensor-list">
-          ${sensors.length === 0 ? `<div class="win-empty">No sensors added yet.</div>` : sensors.map(id => `
+          ${sensors.length === 0 ? `<div class="win-empty">None yet</div>` : sensors.map(id => `
             <div class="win-sensor-row">
               <ha-icon icon="mdi:window-closed"></ha-icon>
-              <span class="win-sensor-id">${esc(id)}</span>
-              <span class="set-reading">${this._entityReading(id)}</span>
-              <button class="win-remove-btn" data-window-sensor="${esc(id)}" title="Remove">
+              <span class="win-sensor-id">${this._entityReading(id) || esc(id)}</span>
+              <button class="win-remove-btn" data-window-sensor="${esc(id)}" title="Remove" aria-label="Remove ${esc(id)}">
                 <ha-icon icon="mdi:close"></ha-icon>
               </button>
             </div>`).join("")}
@@ -1771,7 +1702,7 @@ class GttcPanel extends HTMLElement {
         <div class="win-add-row">
           <input class="win-input" id="winSensorInput" type="text" list="dl-window-sensors"
                  placeholder="binary_sensor.bedroom_window" spellcheck="false" autocomplete="off">
-          <button class="btn btn-sm" id="winAddBtn">Add sensor</button>
+          <button class="btn btn-sm" id="winAddBtn">Add</button>
         </div>
       </div>
     `;
@@ -2017,12 +1948,6 @@ class GttcPanel extends HTMLElement {
 
   _ic(name, cls = "") { return `<ha-icon class="${cls}" icon="mdi:${name}"></ha-icon>`; }
 
-  _liveChip() {
-    const t = this._lastFetchAt ? new Date(this._lastFetchAt) : null;
-    const txt = t ? t.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }).replace(/\s?[AP]M$/i, "") : "—";
-    return `<span class="live-chip" title="Updated ${txt}"><i></i>${txt}</span>`;
-  }
-
   /* The bar every house app shares: Home on the left, this app's tabs, Apps on
      the right; a rail on a wide screen (house-nav block at the end). It lives
      in the shadow root, so each render puts it back. */
@@ -2030,7 +1955,7 @@ class GttcPanel extends HTMLElement {
     if (!this.isConnected || !window.PurdyHouse) return;
     const dirty = Object.keys(this._draft || {}).length;
     const o = {
-      root: this.shadowRoot, hass: this._hass, dark: this.hasAttribute("dark"), accent: "#E8743B", surface: this.hasAttribute("dark") ? "#1a1d23" : "#ffffff", z: 60,
+      root: this.shadowRoot, hass: this._hass, dark: this.hasAttribute("dark"), accent: "#E8590C", surface: this.hasAttribute("dark") ? "#131A26" : "#ffffff", z: 60,
       current: this._activeMainTab,
       tabs: [["now", "thermometer", "Now"], ["schedule", "calendar-blank-outline", "Schedule"],
         ["history", "history", "History"], ["settings", "cog-outline", "Settings"]]
@@ -2049,15 +1974,15 @@ class GttcPanel extends HTMLElement {
   _goTab(tab) {
     if (tab === this._activeMainTab) return window.scrollTo({ top: 0, behavior: "smooth" });
     this._activeMainTab = tab;
-    this._setSheet = null;
+    this._setSheet = null; this._roomSheet = false; this._moreMenu = false;
     if (tab !== "settings") { this._editingZoneId = null; this._zoneFormData = null; }
     window.scrollTo(0, 0);
     if (tab === "settings") return this._loadSettingsData();
     this._render();
   }
 
-  /* Opened from a room on the dashboard (#room=Kitchen): that room's line is
-     lit in the chart and its row is on screen. */
+  /* Opened from a room on the dashboard (#room=Kitchen): the Rooms sheet
+     opens with that room's line lit. */
   _openRoom() {
     const m = /[#&]room=([^&]+)/.exec(location.hash);
     if (!m || this._roomHash === location.hash) return;
@@ -2067,15 +1992,10 @@ class GttcPanel extends HTMLElement {
     this._roomHash = location.hash;
     const i = rooms.findIndex(x => String(x.name || "").toLowerCase() === want);
     if (i < 0) return;
-    if (this._activeMainTab !== "now") { this._activeMainTab = "now"; this._render(); }
+    this._activeMainTab = "now";
+    this._roomSheet = true;
     this._hoverRoom = String(i);
-    this._nowFrame();
-    requestAnimationFrame(() => {
-      const row = this.shadowRoot.querySelector(`.nw-rrow[data-room="${i}"]`);
-      if (row) row.scrollIntoView({ block: "center" });
-      const off = () => { this._hoverRoom = null; this._nowFrame(); };
-      window.addEventListener("pointerdown", off, { once: true, capture: true });
-    });
+    this._render();
   }
 
   // "17:59" ends at 6 PM — short clock for pills and labels: 6p, 6:30a
@@ -2159,25 +2079,28 @@ class GttcPanel extends HTMLElement {
 
   _nowAlerts(d) {
     const out = [];
-    const chip = (ic, txt, btn = "") => `<div class="nw-alert">${this._ic(ic)}<b>${txt}</b>${btn}</div>`;
+    const chip = (ic, txt, btn = "") => `<span class="sk-al">${this._ic(ic)}<b>${txt}</b>${btn}</span>`;
     if (d.vacation_mode) {
       const until = new Date(d.vacation_mode.end_dt).toLocaleDateString([], { month: "short", day: "numeric" });
-      out.push(chip("airplane", `Away · ${until}`, `<button class="nw-abtn" id="clearVacationBtn">End</button>`));
+      out.push(chip("airplane", `Away · ${until}`, `<button id="clearVacationBtn">End</button>`));
     }
     const w = d.windows || {};
-    if (w.open) out.push(chip("window-open-variant", `${w.open_sensors.length} open`, `<button class="nw-abtn js-window-settings">Windows</button>`));
-    else if (w.manual_override) out.push(chip("pause-circle-outline", "Paused", `<button class="nw-abtn" data-auto-toggle="windows" data-on="1">Resume</button>`));
+    if (w.open) {
+      const n = w.open_sensors.length;
+      out.push(chip("window-open-variant", n === 1 ? "Open window" : `${n} windows open`, `<button class="js-window-settings">Show</button>`));
+    } else if (w.manual_override) out.push(chip("pause-circle-outline", "Paused", `<button data-auto-toggle="windows" data-on="1">Resume</button>`));
     if (d.suggest_season_switch) {
       const LABEL = { heating: "Heat", cooling: "Cool", heat_cool: "Both" };
       const other = d.recommended_season || (this._isCooling() ? "heating" : "cooling");
-      out.push(chip("sun-snowflake-variant", `${LABEL[other] || other} weather`, `<button class="nw-abtn" data-season-switch="${other}">Switch</button>`));
+      out.push(chip("sun-snowflake-variant", `${LABEL[other] || other} weather`, `<button data-season-switch="${other}">Switch</button>`));
     }
     if (this._isHeatCool()) {
       const hc = d.heat_cool || {};
       if (hc.cool_locked_out) out.push(chip("snowflake-off", `AC off · under ${hc.cool_lockout_temp}°`));
       if (hc.gap_adjusted_from != null && hc.low != null) out.push(chip("arrow-expand-horizontal", `Heat ${hc.gap_adjusted_from}° → ${hc.low}°`));
     }
-    return out.length ? `<div class="nw-alerts">${out.join("")}</div>` : "";
+    if (this._planIssues(this._schedule.active_preset || "").some(x => x.gap)) out.push(chip("calendar-alert", "Schedule gap", `<button data-goto="schedule">Fix</button>`));
+    return out.length ? `<div class="sk-strip">${out.join("")}</div>` : "";
   }
 
   // The Now page (v2.10.0) is the dashboard's Climate tab moved into the app:
@@ -2187,46 +2110,6 @@ class GttcPanel extends HTMLElement {
   // and the row passing beneath lights its own line (_nowFrame).
 
   _climateId() { return this._diagData?.entity_ids?.climate || "climate.gttc"; }
-
-  // A dot ON the track for the reading, a notch OUTSIDE it for each goal, so
-  // the two can sit 0.2° apart and both still read. Thirteen degrees end to
-  // end, centred on the goal: a tenth of a degree visibly moves the dot.
-  _nowGauge(o) {
-    const size = 300, stroke = 18, pad = 14;
-    const mid = o.lo != null ? (o.hi != null ? (o.lo + o.hi) / 2 : o.lo) : (o.cur != null ? o.cur : 70);
-    const LO = Math.floor(mid - 6), HI = LO + 13;
-    const c = size / 2, r = c - stroke / 2 - pad;
-    const cl = v => Math.max(0, Math.min(1, v));
-    const ang = v => -120 + cl((v - LO) / (HI - LO)) * 240;
-    const P = (a, rr) => { const t = a * Math.PI / 180; return [c + rr * Math.sin(t), c - rr * Math.cos(t)]; };
-    const f = n => n.toFixed(1);
-    const arc = (a0, a1) => { const [x0, y0] = P(a0, r), [x1, y1] = P(a1, r); return `M${f(x0)} ${f(y0)} A${r} ${r} 0 ${a1 - a0 > 180 ? 1 : 0} 1 ${f(x1)} ${f(y1)}`; };
-    const col = o.mode === "cool" ? "var(--gt-cool)" : "var(--gt-heat)";
-    const id = "nwg" + Math.random().toString(36).slice(2, 8);
-    let s = `<svg viewBox="0 0 ${size} ${size}" class="nw-gauge" aria-hidden="true">
-      <defs><linearGradient id="${id}" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="${col}" stop-opacity=".45"/><stop offset="1" stop-color="${col}"/></linearGradient></defs>
-      <path d="${arc(-120, 120)}" fill="none" stroke="var(--gt-track)" stroke-width="${stroke}" stroke-linecap="round"/>`;
-    if (o.cur != null && o.mode !== "off") s += `<path d="${arc(-120, Math.max(-119, ang(o.cur)))}" fill="none" stroke="url(#${id})" stroke-width="${stroke}" stroke-linecap="round" opacity="${o.active ? 1 : .85}"/>`;
-    for (let v = LO; v <= HI; v++) {
-      const a = ang(v), major = v % 5 === 0;
-      const [x1, y1] = P(a, r - stroke / 2 - 5), [x2, y2] = P(a, r - stroke / 2 - (major ? 13 : 8));
-      s += `<line x1="${f(x1)}" y1="${f(y1)}" x2="${f(x2)}" y2="${f(y2)}" stroke="var(--secondary-text)" stroke-width="${major ? 2 : 1.2}" stroke-linecap="round" opacity="${major ? .7 : .35}"/>`;
-    }
-    [[LO, -120], [HI, 120]].forEach(([v, a]) => { const [tx, ty] = P(a, r); s += `<text x="${f(tx)}" y="${f(ty + stroke + 13)}" text-anchor="middle" class="ax">${v}°</text>`; });
-    const notch = (v, fill) => {
-      const ga = ang(v), [n1x, n1y] = P(ga, r + stroke / 2 + 3), [n2x, n2y] = P(ga - 4, r + stroke / 2 + 12), [n3x, n3y] = P(ga + 4, r + stroke / 2 + 12);
-      return `<path d="M${f(n1x)} ${f(n1y)} L${f(n2x)} ${f(n2y)} L${f(n3x)} ${f(n3y)} Z" fill="${fill}"/>`;
-    };
-    if (o.mode !== "off" && o.lo != null) {
-      if (o.hi != null) s += notch(o.lo, "var(--gt-heat)") + notch(o.hi, "var(--gt-cool)");
-      else s += notch(o.lo, col);
-    }
-    if (o.cur != null) {
-      const [ix, iy] = P(ang(o.cur), r);
-      s += `<circle cx="${f(ix)}" cy="${f(iy)}" r="${f(stroke * .62)}" fill="var(--card-bg)" stroke="var(--primary-text)" stroke-width="${f(Math.max(2.5, stroke * .3))}"/>`;
-    }
-    return s + `</svg>`;
-  }
 
   // Which plan the climate entity offers, and which it is on. A tap reads its
   // own choice for 12s or until GTTC agrees, so a second tap is not a no-op.
@@ -2241,82 +2124,75 @@ class GttcPanel extends HTMLElement {
   _nowHold(d) {
     if (!d.override_active) return "";
     const m = Math.max(0, Math.round(d.override_remaining_minutes || 0));
-    const left = m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`;
-    return `<div class="nw-hold">${this._ic(d.override_source === "physical" ? "hand-back-right-outline" : "timer-outline")}
-      <b>${d.override_source === "physical" ? "Thermostat hold" : "Hold"} · ${left} left</b>
-      <button class="nw-holdx js-cancel-override" aria-label="Back to the plan">${this._ic("close")}</button></div>`;
+    const left = m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ""}` : `${m}m`;
+    const wall = d.override_source === "physical";
+    return `<div class="sk-hold">${this._ic(wall ? "thermostat" : "hand-back-right-outline")}
+      <b>${wall ? "Thermostat hold" : "Hold"} · ${left}</b>
+      <button class="js-cancel-override" aria-label="End hold, back to the plan">${this._ic("close")}</button></div>`;
   }
 
   _renderNowTab() {
     const d = this._diagData;
     if (!d) return `<div class="status-loading"><ha-icon icon="mdi:loading"></ha-icon> Loading…</div>`;
-    const s = this._schedule;
     const g = this._nowGoal(d);
     const cur = d.current_temp != null ? Number(d.current_temp) : null;
     const act = g.off ? "off" : d.hvac_action;
     const mode = d.hvac_mode === "off" ? "off" : this._isHeatCool() ? "heat_cool" : this._isCooling() ? "cool" : "heat";
-    const M = [["heat", "Heat"], ["heat_cool", "Heat·Cool"], ["cool", "Cool"], ["off", "Off"]];
+    const M = [["heat", "Heat", "heat"], ["heat_cool", "Both", "both"], ["cool", "Cool", "cool"], ["off", "Off", "both"]];
     const zones = d.zones || [];
-    const dot = t => t != null ? `<i class="nw-dot" style="background:${tempColor(t, s.temp_min, s.temp_max)}"></i>` : "";
-    const t1 = v => v != null ? `${v.toFixed(1)}°` : `<span class="dim">—</span>`;
-    const outdoor = d.features?.outdoor_temp;
     const half = v => Math.round(v * 2) / 2;
     const sel = this._dialSel || "lo";
-    const goal = g.off ? "Off" : g.lo == null ? "—"
-      : g.band ? `<span class="nw-bend ${sel === "lo" ? "on" : ""}" data-dial-sel="lo" role="button">${half(g.lo)}</span>–<span class="nw-bend ${sel === "hi" ? "on" : ""}" data-dial-sel="hi" role="button">${half(g.hi)}</span>°`
-      : `${half(g.lo)}°`;
+    const goal = g.off ? `<b class="dim">Off</b>` : g.lo == null ? `<b class="dim">—</b>`
+      : g.band ? `<b><button type="button" class="heat ${sel === "lo" ? "on" : ""}" data-dial-sel="lo" aria-pressed="${sel === "lo"}" aria-label="Heat goal ${half(g.lo)} degrees">${half(g.lo)}</button><i>–</i><button type="button" class="cool ${sel === "hi" ? "on" : ""}" data-dial-sel="hi" aria-pressed="${sel === "hi"}" aria-label="Cool goal ${half(g.hi)} degrees">${half(g.hi)}°</button></b>`
+      : `<b class="${g.mode}">${half(g.lo)}°</b>`;
     const { list: plans, cur: plan } = this._nowPlans();
     const short = m => String(m).split(/\s+/)[0];
-    const gauge = this._nowGauge({ cur, lo: g.lo, hi: g.band ? g.hi : null, mode: g.mode, active: act === "heating" || act === "cooling" });
     return `
-      <div class="nw">
-        ${this._nowAlerts(d)}
-        <div class="nw-cols">
-          <div class="nw-left">
-            <section class="card nw-dialcard">
-              <div class="nw-dial">${gauge}
-                <div class="nw-dialc"><b>${cur != null ? cur.toFixed(1) : "—"}<sup>°</sup></b><span>${esc(d.active_zone_name)}</span></div>
-              </div>
-              <div class="nw-goalrow">
-                <button class="nw-step" data-goal-step="-1" aria-label="Cooler" ${g.off ? "disabled" : ""}>${this._ic("minus")}</button>
-                <div class="nw-goal nw-goal-${g.mode}"><b>${goal}</b><span>Goal</span></div>
-                <button class="nw-step" data-goal-step="1" aria-label="Warmer" ${g.off ? "disabled" : ""}>${this._ic("plus")}</button>
-              </div>
-              ${this._nowHold(d)}
-              <div class="nw-seg n${M.length}" role="group" aria-label="Mode">
-                ${M.map(([k, l]) => `<button class="nw-sb nw-sb-${k} ${k === mode ? "on" : ""}" data-hvac-mode="${k}" aria-pressed="${k === mode}">${l}</button>`).join("")}
-              </div>
-              ${plans.length > 1 ? `<div class="nw-seg n${plans.length}" role="group" aria-label="Plan">
-                ${plans.map(m => `<button class="nw-sb plan ${m === plan ? "on" : ""}" data-plan="${esc(m)}" aria-pressed="${m === plan}">${esc(short(m))}</button>`).join("")}
-              </div>` : ""}
-            </section>
-            <div class="nw-rooms">
-              ${zones.map(z => `
-                <button class="card nw-room ${z.is_active ? "on" : ""}" data-now-zone="${esc(z.id)}" ${z.is_active ? "disabled" : ""}
-                        title="${z.is_active ? "The plan follows this floor" : "Follow this floor"}">
-                  <span>${esc(z.name)}</span><b>${dot(z.current_temp)}${t1(z.current_temp)}</b></button>`).join("")}
-              <div class="card nw-room nw-out"><span>Outside</span><b>${dot(outdoor)}${t1(outdoor)}</b></div>
-            </div>
-            ${this._renderTodayStrip()}
+      ${this._nowAlerts(d)}
+      <div class="sk-now">
+        <section class="sk-card sk-stack sk-main">
+          ${zones.length > 1 ? this._seg("Floor", zones.map(z => [
+            `${esc(z.name)}${z.is_active ? "" : ` · ${z.current_temp != null ? `${Math.round(z.current_temp)}°` : "—"}`}`,
+            `data-now-zone="${esc(z.id)}" ${z.is_active ? "disabled" : ""}`, z.is_active])) : ""}
+          ${this._nowDial({ cur, lo: g.lo, hi: g.hi, mode: g.mode, act })}
+          <div class="sk-row">
+            <button type="button" class="sk-pm" data-goal-step="-1" aria-label="Lower goal" ${g.off || g.lo == null ? "disabled" : ""}>${this._ic("minus")}</button>
+            <div class="sk-goal">${goal}<small>GOAL</small></div>
+            <button type="button" class="sk-pm" data-goal-step="1" aria-label="Raise goal" ${g.off || g.lo == null ? "disabled" : ""}>${this._ic("plus")}</button>
           </div>
-          <div class="nw-right">${this._nowRoomsBlock(g)}</div>
+          ${this._nowHold(d)}
+          ${this._seg("Mode", M.map(([k, l, c]) => [l, `data-hvac-mode="${k}"`, k === mode, c]))}
+          ${plans.length > 1 ? this._seg("Plan", plans.map(m => [esc(short(m)), `data-plan="${esc(m)}" title="${esc(m)}"`, m === plan])) : ""}
+        </section>
+        <div class="sk-stack sk-side">
+          ${this._nowRoomTiles(d)}
+          ${this._renderTodayStrip()}
+          ${this._isWide() ? this._histDay() : ""}
         </div>
       </div>`;
   }
 
   _renderTodayStrip() {
-    const today = this._todayKey();
-    const entries = this._getEntriesForDay(today);
+    const day = this._todayKey();
+    const band = this._isHeatCool(), cool = this._isCooling();
+    const pieces = [];
+    this._getEntriesForDay(day).forEach((e, i) => {
+      const { a, len } = this._span(e);
+      const b = band ? this._seasonBand(e) : null;
+      const t = this._seasonTemp(e);
+      const clamp = this._clampNote(e);
+      const bg = band && b ? `linear-gradient(0deg, ${this._tone(b.high, true)} 0 10px, ${this._tone(b.low)} 10px)` : this._tone(t, cool);
+      const own = !this._seasonTempIsFallback(e);
+      const txt = (b ? this._fmtBand(b) : this._fmtTemp(t)) + (own ? "" : "*");
+      const tip = `${formatTime12(e.time_start)} – ${formatTime12(e.time_end)}: ${txt}${own ? "" : " (house cooling default)"}${e.zone_id ? `, ${this._getZoneName(e.zone_id)}` : ""}${clamp ? ` (${clamp.text})` : ""}`;
+      const put = (s, n) => pieces.push(`<button type="button" class="sk-bl" data-tl data-day="${day}" data-index="${i}" style="left:${s / 14.4}%;width:${n / 14.4}%;background:${bg}" title="${esc(tip)}" aria-label="${esc(tip)}">${n >= (b ? 230 : 130) ? txt + (clamp ? " ⚠" : "") : ""}</button>`);
+      put(a, Math.min(len, 1440 - a));
+      if (a + len > 1440) put(0, a + len - 1440);
+    });
     return `
-      <section class="card now-today" aria-label="Today" data-goto="schedule" role="button">
-        <div class="week-row-timeline today-timeline">
-          ${this._renderTimelineBlocks(entries, today)}
-          <div class="now-line" style="left:${this._nowPercent()}%"></div>
-        </div>
-        <div class="today-axis">
-          <span style="left:0">12a</span><span style="left:25%">6a</span><span style="left:50%">12p</span>
-          <span style="left:75%">6p</span><span style="left:100%">12a</span>
-        </div>
+      <section class="sk-card" aria-label="Today">
+        <div class="sk-bar tall hatch">${pieces.join("")}<i class="sk-nowl" style="left:${this._nowPercent()}%"></i></div>
+        <div class="sk-ax">${[[0, "12a"], [25, "6a"], [50, "12p"], [75, "6p"], [100, "12a"]].map(([p, l]) => `<span style="left:${p}%">${l}</span>`).join("")}</div>
       </section>`;
   }
 
@@ -2356,15 +2232,15 @@ class GttcPanel extends HTMLElement {
 
   // A room with no reading is hatched and one with no history is an empty
   // box: a flat line through the middle would be a claim about the room.
-  _roomSpark(x, W, H) {
-    if (x.t == null) return `<span class="nw-spk hatch" style="width:${W}px;height:${H}px" role="img" aria-label="No reading"></span>`;
-    const pts = this._roomPts(x.r.temp);
-    if (!pts) return `<span class="nw-spk none" style="width:${W}px;height:${H}px" role="img" aria-label="No history"></span>`;
+  _roomSpark(x, W = 100, H = 24) {
+    if (x.t == null && !x.pts) return `<span class="sk-spk hatch" role="img" aria-label="No reading"></span>`;
+    const pts = x.pts || this._roomPts(x.r.temp);
+    if (!pts) return `<span class="sk-spk" role="img" aria-label="No history"></span>`;
     const p = this._thin(pts, 28), t0 = p[0].t, t1 = p[p.length - 1].t;
     let lo = Math.min(...p.map(q => q.v)), hi = Math.max(...p.map(q => q.v));
     if (hi - lo < 1) { const m = (hi + lo) / 2; lo = m - .5; hi = m + .5; }
     const poly = p.map(q => `${((q.t - t0) / Math.max(1, t1 - t0) * (W - 4) + 2).toFixed(1)},${(H - 3 - (q.v - lo) / (hi - lo) * (H - 6)).toFixed(1)}`).join(" ");
-    return `<svg class="nw-spk" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true"><polyline fill="none" stroke="${x.col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${poly}"/></svg>`;
+    return `<svg class="sk-spk" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><polyline fill="none" stroke="${x.col}" stroke-width="2.25" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round" points="${poly}"/></svg>`;
   }
 
   _roomChart(rooms, goal) {
@@ -2393,30 +2269,6 @@ class GttcPanel extends HTMLElement {
     return s + `</svg>`;
   }
 
-  _nowRoomsBlock(g) {
-    const rooms = this._nowRooms();
-    if (!rooms.length) {
-      return `<button class="card nw-addrooms" data-open-rooms>${this._ic("chart-line")}<b>Rooms</b><span>Add the rooms to chart</span></button>`;
-    }
-    this._ensureRoomHist();
-    const goal = g.off || g.lo == null ? null : g.lo;
-    return `
-      <div class="nw-chartwrap">
-        <section class="card nw-chartcard" id="nwChartCard">
-          <div class="nw-ch-hd">${this._ic("chart-bell-curve-cumulative")}<b id="nwChartT">Rooms</b><span class="nw-chip" id="nwChartV">24h</span></div>
-          ${this._roomChart(rooms, goal)}
-        </section>
-        <div class="nw-roomlist">${rooms.map(x => `
-          <button class="nw-rrow" data-room="${x.i}" data-info="${esc(x.r.temp)}" style="--c:${x.col}">
-            <span class="sw${x.t == null ? " off" : ""}"></span>
-            <span class="nm">${esc(x.r.name)}<small>${x.via ? `via ${esc(x.via)}` : x.hu != null ? `${Math.round(x.hu)}% humidity` : x.t == null ? "not reporting" : "&nbsp;"}</small></span>
-            ${this._roomSpark(x, 64, 26)}
-            ${x.t == null ? `<span class="rv off">${x.off ? "offline" : "—"}</span>` : `<span class="rv">${x.t.toFixed(1)}°</span>`}
-          </button>`).join("")}</div>
-        <div class="nw-runway" id="nwRunway" aria-hidden="true"></div>
-      </div>`;
-  }
-
   // One history call for every room plus the outside sensor (the History
   // page's inside/out card rides on it). Five minutes between calls.
   _ensureRoomHist(force) {
@@ -2442,52 +2294,35 @@ class GttcPanel extends HTMLElement {
       .finally(() => { this._roomHistLoading = false; if (this._activeMainTab !== "settings") this._repaint(); });
   }
 
-  // Scrolling: the room row under the pinned chart lights its line and names
-  // itself in the chart's header. Writes classes and text straight onto the
-  // nodes and never calls _render, so it can run on every scroll event.
+  // Lights one room: its row, its line, and its name and reading in the sheet's
+  // header. Writes straight onto the nodes and never calls _render.
   _nowFrame() {
     const root = this.shadowRoot;
-    if (!root || this._activeMainTab !== "now") return;
-    const chart = root.getElementById("nwChart"), card = root.getElementById("nwChartCard");
+    const card = root && root.getElementById("nwChartCard");
     if (!card) return;
-    const rows = [...root.querySelectorAll(".nw-rrow")];
-    // Room to scroll: on the dashboard the inside/out card under the list let
-    // the last rows reach the pinned chart. Here the list ends the page, so a
-    // spacer gives the last row exactly enough travel to pass under it.
-    const run = root.getElementById("nwRunway");
-    if (run && rows.length) {
-      // At full scroll the last row's top should sit just under the chart.
-      const vh = window.innerHeight || 800;
-      const panel = root.querySelector(".panel");
-      const padB = panel ? parseFloat(getComputedStyle(panel).paddingBottom) || 0 : 0;
-      const stick = parseFloat(getComputedStyle(card).top) || 0;
-      const need = Math.max(0, Math.round(vh - padB - rows[rows.length - 1].offsetHeight - (stick + card.offsetHeight) - 10));
-      if (run.style.height !== need + "px") run.style.height = need + "px";
-    }
-    let act = this._hoverRoom != null ? String(this._hoverRoom) : null;
-    if (act == null) {
-      const cr = card.getBoundingClientRect();
-      const top = parseFloat(getComputedStyle(card).top) || 0;
-      const stuck = cr.top <= top + 14;
-      if (stuck) rows.forEach(r => { if (r.getBoundingClientRect().top <= cr.bottom + 30) act = r.dataset.room; });
-    }
-    rows.forEach(r => { const on = r.dataset.room === act; if (r.classList.contains("on") !== on) r.classList.toggle("on", on); });
-    if (chart) { if (act == null) chart.removeAttribute("data-act"); else chart.setAttribute("data-act", act); }
-    const row = act == null ? null : rows.find(r => r.dataset.room === act);
-    const t = root.getElementById("nwChartT"), v = root.getElementById("nwChartV");
-    const name = row ? row.querySelector(".nm").firstChild.textContent.trim() : "Rooms";
-    const val = row ? (row.querySelector(".rv") || {}).textContent || "24h" : "24h";
-    if (t && t.textContent !== name) t.textContent = name;
-    if (v && v.textContent !== val) v.textContent = val;
+    const chart = root.getElementById("nwChart");
+    const act = this._hoverRoom != null ? String(this._hoverRoom) : null;
+    let row = null;
+    root.querySelectorAll(".nw-rrow").forEach(r => { const on = r.dataset.room === act; r.classList.toggle("on", on); r.setAttribute("aria-pressed", on); if (on) row = r; });
+    if (chart) { if (row) chart.setAttribute("data-act", act); else chart.removeAttribute("data-act"); }
+    root.getElementById("nwChartT").textContent = row ? row.querySelector(".nm").textContent : "Rooms";
+    root.getElementById("nwChartV").textContent = row ? row.querySelector(".rv").textContent : "";
+    const info = root.getElementById("rmInfo");
+    info.hidden = !row;
+    info.dataset.info = row ? row.dataset.info : "";
   }
 
   _onScroll() {
-    if (this._frameRaf) return;
-    this._frameRaf = requestAnimationFrame(() => { this._frameRaf = null; this._nowFrame(); });
+    // The dial card and the desktop chart change with the width, not the scroll.
+    const w = this._isWide();
+    if (this._wasWide === undefined) this._wasWide = w;
+    if (w !== this._wasWide) { this._wasWide = w; if (this._schedule) this._repaint(); }
   }
 
   _attachNowListeners() {
     const root = this.shadowRoot;
+    root.querySelectorAll("[data-goto]").forEach(b => b.addEventListener("click", () => this._goTab(b.dataset.goto)));
+    if (this._activeMainTab !== "now") return;
     root.querySelectorAll("[data-goal-step]").forEach(b => b.addEventListener("click", () => this._stepGoal(Number(b.dataset.goalStep))));
     root.querySelectorAll("[data-dial-sel]").forEach(g => g.addEventListener("click", () => { this._dialSel = g.dataset.dialSel; this._render(); }));
     root.querySelectorAll("[data-hvac-mode]").forEach(b => b.addEventListener("click", () => {
@@ -2509,44 +2344,42 @@ class GttcPanel extends HTMLElement {
         this._render();
       }
     }));
-    root.querySelectorAll("[data-goto]").forEach(b => b.addEventListener("click", () => { this._activeMainTab = b.dataset.goto; this._render(); }));
     root.querySelectorAll("[data-open-rooms]").forEach(b => b.addEventListener("click", () => {
       this._activeMainTab = "settings"; this._setSheet = "chart"; this._loadSettingsData();
     }));
-    root.querySelectorAll(".nw-rrow").forEach(r => {
-      r.addEventListener("click", () => this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: r.dataset.info }, bubbles: true, composed: true })));
-      // A pointer that can hover lights a room as it passes over its row.
-      r.addEventListener("pointerenter", e => { if (e.pointerType === "mouse") { this._hoverRoom = r.dataset.room; this._nowFrame(); } });
-      r.addEventListener("pointerleave", e => { if (e.pointerType === "mouse") { this._hoverRoom = null; this._nowFrame(); } });
-    });
+    const info = id => this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
+    root.querySelectorAll(".sk-room[data-info], #rmInfo").forEach(b => b.addEventListener("click", () => { if (b.dataset.info) info(b.dataset.info); }));
+    root.querySelectorAll("[data-room-open]").forEach(b => b.addEventListener("click", () => {
+      this._roomSheet = true; this._hoverRoom = b.dataset.roomOpen; this._render();
+    }));
+    const close = () => { this._roomSheet = false; this._hoverRoom = null; this._render(); };
+    this._addClick("rmScrim", close);
+    this._addClick("rmClose", close);
+    root.querySelectorAll(".nw-rrow").forEach(r => r.addEventListener("click", () => {
+      this._hoverRoom = this._hoverRoom === r.dataset.room ? null : r.dataset.room;
+      this._nowFrame();
+    }));
   }
 
   // ── Inside and out (History) ──────────────────────────────────────────────
 
   _histInOut() {
-    const d = this._diagData || {};
-    const outId = d.entity_ids?.outdoor_temp;
+    const d = this._diagData || {}, ids = d.entity_ids || {};
     this._ensureRoomHist();
-    const now = Date.now(), t0 = now - 24 * 3600000;
+    const t0 = Date.now() - 24 * 3600000;
     const inside = (this._historyData || []).map(p => ({ t: new Date(p.last_changed || p.lu * 1000).getTime(), v: parseFloat(p.state ?? p.s) }))
       .filter(p => Number.isFinite(p.v) && p.t >= t0);
-    const outside = outId ? (this._roomPts(outId, t0) || []) : [];
-    const key = (cls, name, v) => `<span class="io-key ${cls}"><i></i>${name}<b>${v == null ? "—" : Number(v).toFixed(1) + "°"}</b></span>`;
-    const inNow = d.current_temp, outNow = d.features?.outdoor_temp;
-    const head = (range) => `<div class="io-hd"><b class="hs-h">Inside and out</b>${range ? `<span class="nw-chip">${range}</span>` : ""}</div>
-      <div class="io-keys">${key("in", "Inside", inNow)}${key("out", "Outside", outNow)}</div>`;
-    if (inside.length < 2 && outside.length < 2) return `<section class="card hs-card">${head("")}<div class="nw-empty">${this._histLoading || this._roomHistLoading ? "Loading\u2026" : this._histErr || this._roomHistErr ? "History would not load" : "No history yet"}</div></section>`;
-    const all = [...inside, ...outside].map(p => p.v);
-    const lo = Math.floor(Math.min(...all)) - 1, hi = Math.ceil(Math.max(...all)) + 1;
-    const W = 340, H = 120;
-    const xx = t => (t - t0) / (now - t0) * W, yy = v => 6 + (hi - v) / (hi - lo) * (H - 12);
-    const path = pts => this._thin(pts, 90).map((p, i) => `${i ? "L" : "M"}${xx(p.t).toFixed(1)} ${yy(p.v).toFixed(1)}`).join("");
-    const area = (pts, cls) => pts.length < 2 ? "" : `<path class="io-a ${cls}" d="${path(pts)}L${xx(this._thin(pts, 90).slice(-1)[0].t).toFixed(1)} ${H}L${xx(this._thin(pts, 90)[0].t).toFixed(1)} ${H}Z"/><path class="io-l ${cls}" d="${path(pts)}"/>`;
-    const ax = [0, 1, 2, 3, 4].map(k => k === 4 ? "<span>now</span>"
-      : `<span>${new Date(t0 + k * 6 * 3600000).toLocaleTimeString([], { hour: "numeric" }).replace(/\s?([AP])M/i, (a, b) => b.toLowerCase())}</span>`).join("");
-    return `<section class="card hs-card">${head(`${lo + 1}–${hi - 1}°`)}
-      <svg class="io-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Inside and outside over 24 hours">${area(outside, "out")}${area(inside, "in")}</svg>
-      <div class="io-ax">${ax}</div></section>`;
+    const outside = ids.outdoor_temp ? (this._roomPts(ids.outdoor_temp, t0) || []) : [];
+    const half = (name, id, pts, col, busy, err) => {
+      const vs = pts.map(p => p.v), lo = Math.round(Math.min(...vs)), hi = Math.round(Math.max(...vs));
+      const ok = pts.length > 1;
+      return `<button type="button" class="sk-card sk-half" ${id ? `data-info="${esc(id)}"` : "disabled"}><span class="sk-sm">${name}</span>
+        <b class="sk-n2">${ok ? (lo === hi ? `${lo}°` : `${lo}–${hi}°`) : "—"}</b>
+        ${ok ? this._roomSpark({ t: null, r: { temp: id }, col, pts }, 100, 40) : `<span class="sk-sm hs-none">${busy ? "Loading…" : err ? "History would not load" : "No history yet"}</span>`}</button>`;
+    };
+    return `<div class="hs-pair">
+      ${half("Inside", ids.active_zone_temp, inside, "var(--sk-ink)", this._histLoading, this._histErr)}
+      ${half("Outside", ids.outdoor_temp, outside, "var(--sk-rain)", this._roomHistLoading, this._roomHistErr)}</div>`;
   }
 
   // ── Settings: rooms on the Now chart ──────────────────────────────────────
@@ -2554,15 +2387,13 @@ class GttcPanel extends HTMLElement {
   _renderSettings_chart() {
     const rooms = this._settingsData?.rooms || [];
     return `
-      <p class="set-lede">Each room is one line on the Now chart. Changes apply immediately.</p>
       <div class="win-sensor-list">
-        ${rooms.length === 0 ? `<div class="win-empty">No rooms yet.</div>` : rooms.map((r, i) => `
+        ${rooms.length === 0 ? `<div class="win-empty">No rooms yet</div>` : rooms.map((r, i) => `
           <div class="win-sensor-row">
             <i class="rm-sw" style="background:var(--rm${i % 6})"></i>
-            <span class="win-sensor-id"><b>${esc(r.name)}</b><br>${esc(r.temp)}${r.humidity ? ` · ${esc(r.humidity)}` : ""}</span>
-            <span class="set-reading">${this._entityReading(r.temp)}</span>
-            <button class="win-remove-btn" data-room-up="${i}" title="Move up" ${i === 0 ? "disabled" : ""}><ha-icon icon="mdi:arrow-up"></ha-icon></button>
-            <button class="win-remove-btn" data-room-del="${i}" title="Remove"><ha-icon icon="mdi:close"></ha-icon></button>
+            <span class="win-sensor-id"><b>${esc(r.name)}</b><br>${this._entityReading(r.temp) || esc(r.temp)}</span>
+            <button class="win-remove-btn" data-room-up="${i}" title="Move up" aria-label="Move ${esc(r.name)} up" ${i === 0 ? "disabled" : ""}><ha-icon icon="mdi:arrow-up"></ha-icon></button>
+            <button class="win-remove-btn" data-room-del="${i}" title="Remove" aria-label="Remove ${esc(r.name)}"><ha-icon icon="mdi:close"></ha-icon></button>
           </div>`).join("")}
       </div>
       <div class="rm-add">
@@ -2623,27 +2454,24 @@ class GttcPanel extends HTMLElement {
 
   _renderScheduleTab() {
     const s = this._schedule;
-    const d = this._diagData || {};
     const plan = this._viewPlan();
     const running = s.active_preset || "";
     const isRunning = plan === running;
     const mode = this._planMode(plan);
-    const tgt = this._planTarget(plan);
-    const cur = d.current_entry;
     const canEach = !!plan || s.mode === "per_day";
-    const custom = plan && s.presets?.[plan] && !s.presets[plan].is_builtin;
     const view = this._sxViewSeason();
+    const cool = view === "cooling";
     const today = this._todayKey();
     const ax = m => ((m - 360 + 1440) % 1440) / 1440 * 100;
 
     const cards = this._planKeys().map(k => {
-      const kb = this._blocksOf(this._planDayList(k, today));
       const n = this._planIssues(k).length;
+      const label = this._planLabel(k);
       return `
-        <button class="sx-plan ${k === plan ? "sx-plan-on" : ""}" data-plan="${esc(k)}" aria-pressed="${k === plan}">
-          <span class="sx-plan-top"><b>${esc(this._planLabel(k))}</b>${k === running ? `<i class="sx-rundot" title="Running"></i>`
-            : n ? `<i class="sx-chkdot" title="${n} to check"></i>` : ""}</span>
-          <span class="sx-mini">${this._miniBar(kb)}</span>
+        <button type="button" class="sk-plan ${k === plan ? "on" : ""}" data-plan="${esc(k)}" aria-pressed="${k === plan}"
+          aria-label="${esc(label)}${k === running ? ", running" : ""}${n ? `, ${n} to check` : ""}">
+          <span class="sk-pt"><b>${esc(label)}</b>${k === running ? `<i class="sk-dot run" title="Running"></i>` : ""}${n ? `<i class="sk-dot" title="${n} to check"></i>` : ""}</span>
+          <span class="sk-mini hatch">${this._miniBar(this._blocksOf(this._planDayList(k, today)))}</span>
         </button>`;
     }).join("");
 
@@ -2651,72 +2479,45 @@ class GttcPanel extends HTMLElement {
     const nowM = now.getHours() * 60 + now.getMinutes();
     const rows = DAYS_ORDERED.map(day => {
       const blocks = this._blocksOf(this._planDayList(plan, day));
-      const inTgt = tgt.days.includes(day);
       const segs = blocks.map((b, bi) => {
         const t = this._sxTemp(b.e);
-        const bg = t != null ? tempColor(t, s.temp_min, s.temp_max) : "var(--divider)";
-        const fg = t != null ? tempInk(t, s.temp_min, s.temp_max) : "var(--primary-text)";
-        const isLive = isRunning && day === today && cur && b.parts.some(p => p.time_start === cur.time_start && p.time_end === cur.time_end);
         const l = ax(b.a), w = b.len / 14.4;
         const pieces = l + w > 100.01 ? [[l, 100 - l], [0, w - (100 - l)]] : [[l, w]];
-        return pieces.map(([pl, pw], i) => `
-          <button class="sx-seg ${isLive ? "sx-seg-live" : ""}" data-day="${day}" data-block="${bi}"
-                  style="left:${pl}%;width:${pw}%;background:${bg};color:${fg}"
-                  aria-label="${DAY_LABELS[day]} ${esc(b.name)} ${this._blockRange(b)} ${t != null ? t + "°" : ""}">
-            ${i === 0 && pw > 9 ? `<b>${t != null ? t + "°" : "—"}</b>${pw > 22 ? `<span>${this._short12(b.a)}</span>` : ""}` : ""}
-          </button>`).join("");
+        return pieces.map(([pl, pw], i) => `<button type="button" class="sk-bl sx-seg" data-day="${day}" data-block="${bi}"
+          style="left:${pl}%;width:${pw}%;background:${this._tone(t, cool)}"
+          aria-label="${DAY_LABELS[day]} ${esc(b.name)} ${this._blockRange(b)} ${t != null ? t + "°" : "no goal"}">${pw > 12 && pw >= Math.max(...pieces.map(p => p[1])) && (i === 0 || pieces[0][1] < pw) ? (t != null ? t + "°" : "—") : ""}</button>`).join("");
       }).join("");
-      const gaps = this._gapsOf(this._planDayList(plan, day));
-      return `
-        <span class="sx-dl ${day === today ? "on" : ""}">${DAY_LABELS[day].slice(0, 2)}</span>
-        <div class="sx-track ${inTgt ? "sx-track-tgt" : ""} ${gaps.length ? "sx-track-gap" : ""}">
-          ${segs || `<span class="sx-empty">—</span>`}
-          ${day === today && blocks.length ? `<i class="sx-nowline" style="left:${ax(nowM)}%"></i>` : ""}
-        </div>`;
+      return `<span class="sk-dl ${day === today ? "on" : ""}">${DAY_LABELS[day].slice(0, 2)}</span>
+        <div class="sk-bar hatch">${segs}${day === today ? `<i class="sk-nowl" style="left:${ax(nowM)}%"></i>` : ""}</div>`;
     }).join("");
 
-    const tabs = [["all", "Same"], ["split", "Wkdy · Wknd"], ...(canEach ? [["each", "Each"]] : [])]
-      .map(([k, l]) => `<button class="sx-segbtn" data-pmode="${k}" aria-pressed="${mode === k}">${l}</button>`).join("");
-    /* A gap is drawn on the week as a hatched span; the sentence under it said
-       the same thing in red (2026-12-05). The plan's dot still counts it. */
+    /* A gap is hatched on the week, so it gets no sentence. The plan's dot
+       still counts it. */
     const issues = this._planIssues(plan).filter(x => !x.gap);
+    const press = (list, at, on, c = "on") => list.map(([k, l]) => [l, `${at}="${k}"`, k === on, c === "season" ? (k === "cooling" ? "cool" : "heat") : c]);
 
     return `
-      <div class="sx sx2">
-        <div class="sx-plans" role="group" aria-label="Plans">
-          ${cards}
-          <button class="sx-plan sx-plan-add" id="createPresetBtn" aria-label="New plan">${this._ic("plus")}</button>
+      <div class="sk-sched">
+        <div class="sk-stack">
+          <div class="sk-plans" role="group" aria-label="Plans">${cards}</div>
+          ${isRunning ? "" : `<button type="button" class="sk-go" data-run-plan="${esc(plan)}">Run ${esc(this._planLabel(plan))}</button>`}
         </div>
-        <section class="card sx-week">
-          <div class="sx-bar">
-            <div class="sx-segs sx-view" role="group" aria-label="Show">
-              <button class="sx-segbtn sx-v-heat" data-sview="heating" aria-pressed="${view === "heating"}">${this._ic("fire")}Heat</button>
-              <button class="sx-segbtn sx-v-cool" data-sview="cooling" aria-pressed="${view === "cooling"}">${this._ic("snowflake")}Cool</button>
-            </div>
-            <span class="sx-grow"></span>
-            <button class="sx-round" id="undoBtn" aria-label="Undo" ${s.can_undo ? "" : "disabled"}>${this._ic("undo")}</button>
-            <button class="sx-round sx-round-ink" id="sxAddBtn" aria-label="Add a block">${this._ic("plus")}</button>
+        <section class="sk-card sk-week-card">
+          <div class="sk-row sk-tools">
+            <div class="sk-view">${this._seg("Show", press([["heating", "Heat"], ["cooling", "Cool"]], "data-sview", view, "season"))}</div>
+            <span class="grow"></span>
+            <button type="button" class="sk-rd" id="undoBtn" aria-label="Undo" ${s.can_undo ? "" : "disabled"}>${this._ic("undo")}</button>
+            <button type="button" class="sk-rd" id="skMore" aria-label="More">${this._ic("dots-horizontal")}</button>
+            <button type="button" class="sk-rd solid" id="sxAddBtn" aria-label="Add a block">${this._ic("plus")}</button>
           </div>
-          <div class="sx-grid">
-            ${rows}
-            <span></span>
-            <div class="sx-axis2"><span>6a</span><span>12p</span><span>6p</span><span>12a</span><span>6a</span></div>
+          <div class="sk-week">${rows}<span></span>
+            <div class="sk-ax">${[[0, "6a"], [25, "12p"], [50, "6p"], [75, "12a"], [100, "6a"]].map(([p, l]) => `<span style="left:${p}%">${l}</span>`).join("")}</div>
           </div>
-          <div class="sx-days">
-            ${this._ic("calendar-sync-outline")}<div class="sx-segs" role="group" aria-label="Days edit together">${tabs}</div>
-          </div>
-          ${issues.length ? `<div class="sx-issues">${issues.map(x => `<div class="sx-issue">${this._ic("alert-outline")}<span>${x.text}</span></div>`).join("")}</div>` : ""}
+          ${this._seg("Days edited together", press([["all", "Same"], ["split", "5 + 2"], ...(canEach ? [["each", "Each"]] : [])], "data-pmode", mode))}
+          ${issues.map(x => `<div class="sk-note warn">${this._ic("alert-outline")}<span>${x.text}</span></div>`).join("")}
         </section>
-        <div class="sx-tools">
-          ${isRunning ? "" : `<button class="sx-pill sx-pill-ink" data-run-plan="${esc(plan)}">${this._ic("play")}Run ${esc(this._planLabel(plan))}</button>`}
-          ${custom ? `<button class="sx-pill" id="renamePresetBtn">${this._ic("pencil-outline")}Rename</button>
-            <button class="sx-pill" id="deletePresetBtn">${this._ic("delete-outline")}Delete</button>` : ""}
-          <button class="sx-pill" id="redoBtn" ${s.can_redo ? "" : "disabled"}>${this._ic("redo")}Redo</button>
-          <button class="sx-pill" id="exportBtn">${this._ic("export-variant")}Export</button>
-          <button class="sx-pill" id="importBtn">${this._ic("import")}Import</button>
-        </div>
-        ${plan ? "" : `<div class="sx-basemode">${this._renderScheduleMode()}</div>`}
       </div>
+      ${this._moreMenu ? this._renderMoreSheet(plan) : ""}
       ${this._blk ? this._renderBlockDrawer() : ""}`;
   }
 
@@ -2743,8 +2544,7 @@ class GttcPanel extends HTMLElement {
   _renderBlockDrawer() {
     const B = this._blk;
     const d = B.draft;
-    const s = this._schedule;
-    const zones = s.zones || [];
+    const zones = this._schedule.zones || [];
     const { a, len } = this._blkSpan();
     const list = this._planDayList(B.plan, B.rep);
     const after = this._paintDay(list, B.parts, { a, len, e: this._blkEntry() });
@@ -2754,48 +2554,36 @@ class GttcPanel extends HTMLElement {
       return false;
     });
     const newGaps = this._gapsOf(after);
-    const chip = (t, k) => `<span class="sx-chip" style="background:${tempColor(t, s.temp_min, s.temp_max)};color:${tempInk(t, s.temp_min, s.temp_max)}">${t}°</span>`;
-    const stepper = (key, ic, cls, label) => `
-      <div class="sx-stp ${cls}">
-        ${this._ic(ic)}
-        <button class="sx-step" data-sstep="${key}:-1" aria-label="${label} lower">−</button>
-        ${chip(d[key], key)}
-        <button class="sx-step" data-sstep="${key}:1" aria-label="${label} higher">+</button>
-      </div>`;
-    const dayChips = DAYS_ORDERED.map(x => `<button type="button" class="sx-dchip ${B.days.includes(x) ? "on" : ""}" data-sday="${x}"
-      aria-pressed="${B.days.includes(x)}" aria-label="${DAY_LABELS[x]}">${DAY_LABELS[x][0]}</button>`).join("");
     const hrs = len / 60;
+    const step = (key, cls, word) => `
+      <div class="sk-row sk-step">
+        <button type="button" class="sk-pm" data-sstep="${key}:-1" aria-label="${word} lower">${this._ic("minus")}</button>
+        <div class="sk-goal big"><b class="${cls}">${d[key]}°</b><small>${word.toUpperCase()}</small></div>
+        <button type="button" class="sk-pm" data-sstep="${key}:1" aria-label="${word} higher">${this._ic("plus")}</button>
+      </div>`;
+    const one = this._sxViewSeason() === "cooling" ? "cool" : "heat";
     return `
-      <div class="sx-scrim" id="sxScrim"></div>
-      <aside class="sx-drawer" role="dialog" aria-label="${B.isNew ? "Add a block" : "Edit " + esc(d.name)}">
-        <i class="sx-grab"></i>
-        <div class="sx-drh">
-          <b class="sx-title">${B.isNew ? "New block" : esc(d.name)}</b>
-          ${B.isNew ? "" : `<button class="sx-round" id="sxDelete" aria-label="Delete block">${B.armDelete ? `<span class="sx-arm">Tap again to delete</span>` : this._ic("delete-outline")}</button>`}
-          <button class="sx-round" id="sxClose" aria-label="Close">${this._ic("close")}</button>
+      <div class="sk-scrim" id="sxScrim"></div>
+      <div class="sk-sheet" data-sheet="block" role="dialog" aria-modal="true" aria-label="${B.isNew ? "Add a block" : "Edit " + esc(d.name)}">
+        <div class="sk-grab"></div>
+        <div class="sk-row">
+          <b class="sk-n2 grow">${B.isNew ? "New block" : esc(d.name)}</b>
+          ${B.isNew ? "" : `<button type="button" class="sk-rd ${B.armDelete ? "arm" : ""}" id="sxDelete" aria-label="Delete block">${B.armDelete ? "Tap again to delete" : this._ic("delete-outline")}</button>`}
+          <button type="button" class="sk-rd" id="sxClose" aria-label="Close">${this._ic("close")}</button>
         </div>
-        <div class="sx-drb">
-          <div class="sx-times">
-            <label class="sx-time"><input type="time" id="sxStart" value="${d.start}" aria-label="Starts"></label>
-            ${this._ic("arrow-right")}
-            <label class="sx-time"><input type="time" id="sxEnd" value="${d.end}" aria-label="Ends"></label>
-            <span class="sx-dur">${len >= 1440 ? "24h" : `${Number.isInteger(hrs) ? hrs : hrs.toFixed(1)}h`}</span>
-          </div>
-          ${trimmed.length ? `<div class="sx-note">${this._ic("content-cut")}Trims ${trimmed.map(b => esc(b.name)).join(" · ")} to make room</div>` : ""}
-          ${newGaps.length ? `<div class="sx-note sx-note-warn">${this._ic("alert-outline")}Gap ${newGaps.map(([x, y]) => `${this._short12(x)}–${this._short12(y)}`).join(", ")}</div>` : ""}
-          ${d.split ? stepper("temp", "fire", "sx-stp-heat", "Heat") + stepper("cool", "snowflake", "sx-stp-cool", "Cool")
-            : stepper("temp", "thermometer", "", "Goal")}
-          <label class="sx-split"><input type="checkbox" id="sxSplit" ${d.split ? "checked" : ""}>${this._ic("fire")}${this._ic("snowflake")}<span>Separate heat and cool</span></label>
-          <div class="sx-zones" role="group" aria-label="Room">
-            ${zones.map(z => `<button class="sx-zone" data-szone="${esc(z.id)}" aria-pressed="${d.zone === z.id}">${esc(z.name)}</button>`).join("")}
-          </div>
-          <div class="sx-dchips" aria-label="Days this saves to">${dayChips}</div>
+        ${d.split ? step("temp", "heat", "Heat") + step("cool", "cool", "Cool") : step("temp", one, "Goal")}
+        <div class="sk-row">
+          <input class="sk-tm" type="time" id="sxStart" value="${d.start}" aria-label="Starts">
+          <span class="sk-sm">${len >= 1440 ? "24h" : `${Number.isInteger(hrs) ? hrs : hrs.toFixed(1)}h`}</span>
+          <input class="sk-tm" type="time" id="sxEnd" value="${d.end}" aria-label="Ends">
         </div>
-        <div class="sx-drf">
-          <button class="btn btn-add sx-big-btn" id="sxSave" ${B.days.length ? "" : "disabled"}>Save</button>
-          <button class="btn btn-cancel sx-big-btn" id="sxCancel">Cancel</button>
-        </div>
-      </aside>`;
+        ${trimmed.length ? `<div class="sk-note">${this._ic("content-cut")}<span>Trims ${trimmed.map(b => esc(b.name)).join(" · ")}</span></div>` : ""}
+        ${newGaps.length ? `<div class="sk-note warn">${this._ic("alert-outline")}<span>Gap ${newGaps.map(([x, y]) => `${this._short12(x)}–${this._short12(y)}`).join(", ")}</span></div>` : ""}
+        ${zones.length ? this._seg("Floor", zones.map(z => [esc(z.name), `data-szone="${esc(z.id)}"`, d.zone === z.id])) : ""}
+        <div class="sk-days" role="group" aria-label="Days this saves to">${DAYS_ORDERED.map(x => `<button type="button" class="${B.days.includes(x) ? "on" : ""}" data-sday="${x}" aria-pressed="${B.days.includes(x)}" aria-label="${DAY_LABELS[x]}">${DAY_LABELS[x][0]}</button>`).join("")}</div>
+        <label class="sk-li"><b class="grow">Separate cool goal</b><input class="sk-tg" type="checkbox" role="switch" id="sxSplit" ${d.split ? "checked" : ""}></label>
+        <button type="button" class="sk-go" id="sxSave" ${B.days.length ? "" : "disabled"}>Save</button>
+      </div>`;
   }
 
   _attachScheduleTabListeners() {
@@ -2809,6 +2597,10 @@ class GttcPanel extends HTMLElement {
     root.querySelectorAll("[data-sview]").forEach(b => b.addEventListener("click", () => { this._sxView = b.dataset.sview; rerender(); }));
     root.querySelectorAll(".sx-seg").forEach(b => b.addEventListener("click", () => this._openDayBlock(b.dataset.day, parseInt(b.dataset.block))));
     this._addClick("sxAddBtn", () => this._openBlock(null));
+    const more = on => () => { this._moreMenu = on; rerender(); };
+    this._addClick("skMore", more(true)); this._addClick("moreClose", more(false)); this._addClick("moreScrim", more(false));
+    // Runs before the row's own handler, so whatever it opens is not under this sheet
+    root.getElementById("moreList")?.addEventListener("click", e => { if (e.target.closest("button")) { this._moreMenu = false; queueMicrotask(rerender); } }, true);
     if (!this._blk) return;
     const d = this._blk.draft;
     const close = () => { this._blk = null; rerender(); };
@@ -2967,14 +2759,10 @@ class GttcPanel extends HTMLElement {
     return new Date(k + "T12:00").toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
   }
 
-  _histTile(ic, v, l, span = 2, col = "") {
-    return `<div class="card hs-tile" style="grid-column:span ${span}">${this._ic(ic, col)}<b>${v}</b><span>${l}</span></div>`;
-  }
-
-  // Charts are drawn at the width they are shown at, so 12px text is 12px
   _chartW() {
-    const w = (this.shadowRoot?.querySelector(".content")?.clientWidth || this.clientWidth || 390) - 32;
-    return Math.max(300, Math.min(1000, w));
+    let w = this.shadowRoot?.querySelector(".content")?.clientWidth || this.clientWidth || 390;
+    if (this._isWide() && this._activeMainTab === "now") w -= 414;
+    return Math.max(300, Math.min(1100, w - 36));
   }
 
   _fmtH(min) {
@@ -3007,35 +2795,15 @@ class GttcPanel extends HTMLElement {
     this._ensureHistory();
     const v = this._histView || "week";
     return `
-      <div class="hs">
-        <div class="hs-seg" role="group" aria-label="Range">
-          <button data-hview="week" aria-pressed="${v === "week"}">Week</button>
-          <button data-hview="year" aria-pressed="${v === "year"}">Year</button>
-        </div>
+      <div class="sk-hist">
+        <div class="hs-pick">${this._seg("Range", [["Week", 'data-hview="week"', v === "week"], ["Year", 'data-hview="year"', v === "year"]])}</div>
         ${v === "year" ? this._renderHistoryYear() : this._renderHistoryWeek()}
       </div>`;
   }
 
   _renderHistoryWeek() {
-    const d = this._diagData || {};
-    const rd = this._runtimeData;
-    const days = this._runtimeDays();
-    const keys = Object.keys(days).sort();
-    const from = this._dayKey(-6), last7 = keys.filter(k => k >= from);
-    const cool = this._isCooling();
-    const td = rd?.today;
-    const todayM = (cool ? td?.cooling_min : this._isHeatCool() && td?.heating_min != null ? td.heating_min + (td.cooling_min || 0) : td?.heating_min) ?? null;
-    const weekM = last7.length ? last7.reduce((a, k) => a + days[k].h + days[k].c, 0) : null;
-    const outdoor = d.features?.outdoor_temp;
-    return `
-      <div class="hs-tiles">
-        ${this._histTile(cool ? "snowflake" : "fire", this._fmtH(todayM), "Today", 2, cool ? "c-cool" : "c-heat")}
-        ${this._histTile("calendar-week", this._fmtH(weekM), "7 days")}
-        ${this._histTile("thermometer", outdoor != null ? `${Math.round(outdoor)}°` : "—", "Outside")}
-      </div>
-      <section class="card hs-card"><b class="hs-h">24h</b>${this._hist24()}</section>
-      <section class="card hs-card"><b class="hs-h">7 days</b>${this._hist7(days, last7)}</section>
-      ${this._histInOut()}`;
+    return `${this._histDay()}
+      <div class="hs-duo">${this._hist7(this._runtimeDays())}${this._histInOut()}</div>`;
   }
 
   _hist24() {
@@ -3071,20 +2839,21 @@ class GttcPanel extends HTMLElement {
     if (!pts.length && !steps.length) return this._histEmpty("chart-line", "No readings yet");
     let TMIN = Math.floor(Math.min(...temps) - 1), TMAX = Math.ceil(Math.max(...temps) + 1);
     if (TMAX - TMIN < 4) { TMIN -= 1; TMAX += 1; }
-    const W = this._chartW(), H = 230, X0 = 30, X1 = W - 6, Y0 = 186, Y1 = 46;
+    const W = this._chartW(), H = 172, X0 = 0, X1 = W;
     const hx = t => +(X0 + (t - t0) / (now - t0) * (X1 - X0)).toFixed(1);
-    const ty = v => +(Y0 - (v - TMIN) / (TMAX - TMIN) * (Y0 - Y1)).toFixed(1);
-    const step = (TMAX - TMIN) > 8 ? 4 : 2;
-    let grid = "";
-    for (let v = Math.ceil(TMIN / step) * step; v <= TMAX; v += step) {
-      grid += `<line x1="${X0}" y1="${ty(v)}" x2="${X1}" y2="${ty(v)}" class="hs-grid"/>${this._svgT(X0 - 6, ty(v), v + "°", 11, 600, "var(--secondary-text)", "end")}`;
-    }
-    const goal = steps.map((e, i) => {
-      if (parked(e)) return "";
-      const x1 = hx(Math.max(t0, e.t)), x2 = hx(i < steps.length - 1 ? steps[i + 1].t : now);
-      const one = v => `<line x1="${x1}" y1="${ty(v)}" x2="${Math.max(x1 + 1, x2)}" y2="${ty(v)}" style="stroke:${tempColor(v + 0.5, s.temp_min, s.temp_max)};stroke-width:6px;stroke-linecap:round;opacity:.9"/>`;
-      return one(e.target_temp) + (e.target_high != null ? one(e.target_high) : "");
-    }).join("");
+    const ty = v => +(124 - (v - TMIN) / (TMAX - TMIN) * 112).toFixed(1);
+    // The goal as one stepped line, broken where it was paused
+    const goalPath = key => {
+      let p = "", on = false;
+      steps.forEach((e, i) => {
+        const v = e[key];
+        if (parked(e) || v == null) { on = false; return; }
+        const x1 = hx(Math.max(t0, e.t)), x2 = hx(i < steps.length - 1 ? steps[i + 1].t : now);
+        p += `${on ? "V" : `M${x1} `}${ty(v)}H${Math.max(x1 + 1, x2)}`; on = true;
+      });
+      return p;
+    };
+    const goal = ["target_temp", "target_high"].map(goalPath).filter(Boolean).map(p => `<path d="${p}" class="hs-goal"/>`).join("");
     let curve = "";
     pts.filter(p => p.t >= t0).forEach((p, i) => { curve += `${i ? "L" : "M"}${hx(p.t)} ${ty(p.v)} `; });
     // Runs from the climate entity's hvac_action
@@ -3101,37 +2870,17 @@ class GttcPanel extends HTMLElement {
     for (let i = runs.length - 1; i > 0; i--) {
       if (runs[i].a === runs[i - 1].a && runs[i].s - runs[i - 1].e < 15 * 60000) { runs[i - 1].e = runs[i].e; runs.splice(i, 1); }
     }
-    const runBars = runs.filter(r => r.e > t0).map(r => `<rect x="${hx(Math.max(t0, r.s))}" y="${Y0 + 8}" width="${Math.max(2, hx(r.e) - hx(Math.max(t0, r.s))).toFixed(1)}" height="6" rx="3" class="${r.a === "cooling" ? "f-cool" : "f-heat"}"/>`).join("");
-    const ICON = {
-      window_open: "M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM12 3v18M4 12h16",
-      schedule: "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM3 10h18M8 3v4M16 3v4",
-      physical_override: "M8 13V5.5a1.5 1.5 0 0 1 3 0V11M11 10V4.5a1.5 1.5 0 0 1 3 0V11M14 10.5V6a1.5 1.5 0 0 1 3 0v7a7 7 0 0 1-7 7h-.5a6 6 0 0 1-5-2.7L3 15.5a1.5 1.5 0 0 1 2.4-1.8L8 16",
-      manual_override: "M12 5a8 8 0 1 1 0 16 8 8 0 0 1 0-16zM12 9v4l2.5 2M9 2h6",
-      heat_pump_step: "M13 2L4 14h7l-1 8 9-12h-7z", tou_adjustment: "M13 2L4 14h7l-1 8 9-12h-7z",
-      precondition: "M12 3v5M5 10l2 2M19 10l-2 2M3 17h18M7 17a5 5 0 0 1 10 0",
-      occupancy_away: "M3 11l9-7 9 7M5 10v10h14V10", vacation: "M2 16l20-7-4-3-6 3-5-3-2 1 4 4-4 2-2-1z",
-    };
-    const warm = r => /override|window/.test(r);
-    let lastX = -99;
-    const events = steps.filter(e => e.t >= t0 && !e.derived).map(e => {
-      const lx = hx(e.t);
-      let x = lx; if (x - lastX < 28 && lastX + 28 <= X1 - 6) x = +(lastX + 28).toFixed(1); lastX = x;
-      const path = ICON[e.reason] || ICON.schedule;
-      return `<g><title>${esc(this._reasonLabel(e.reason))} · ${new Date(e.t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</title>
-        <line x1="${lx}" y1="30" x2="${lx}" y2="${Y0}" class="hs-evline"/>
-        <circle cx="${x}" cy="15" r="13" class="${warm(e.reason) ? "hs-ev-warm" : "hs-ev"}"/>
-        <g transform="translate(${(x - 8).toFixed(1)} 7) scale(0.67)"><path d="${path}" class="${warm(e.reason) ? "hs-evi-warm" : "hs-evi"}"/></g></g>`;
-    }).join("");
-    let axis = "";
+    const runBars = runs.filter(r => r.e > t0).map(r => `<rect x="${hx(Math.max(t0, r.s))}" y="136" width="${Math.max(4, hx(r.e) - hx(Math.max(t0, r.s))).toFixed(1)}" height="8" rx="4" class="${r.a === "cooling" ? "f-cool" : "f-heat"}"/>`).join("");
+    let axis = this._svgT(X1, H - 8, "Now", 11, 600, "var(--sk-dim)", "end");
     const d0 = new Date(t0); d0.setMinutes(0, 0, 0);
     for (let t = d0.getTime() + 3600e3; t < now; t += 3600e3) {
       const h = new Date(t).getHours();
-      if (h % 6 === 0) axis += this._svgT(hx(t), H - 8, this._short12(h * 60), 11, 600, "var(--secondary-text)");
+      if (h % 6 === 0 && hx(t) > 12 && hx(t) < X1 - 44) axis += this._svgT(hx(t), H - 8, this._short12(h * 60), 11, 600, "var(--sk-dim)");
     }
     const inWinPts = pts.filter(p => p.t >= t0 - 6 * 3600e3);
     const evs = steps.filter(e => e.t >= t0 && !e.derived);
     const svg = `<svg class="hs-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Last 24 hours: room temperature, goal and why it changed">
-      ${grid}${runBars}${goal}<path d="${curve}" class="hs-curve"/>${events}${axis}</svg>`;
+      ${runBars}${goal}<path d="${curve}" class="hs-curve"/>${axis}</svg>`;
     return this._scrubWrap("d24", svg, (x) => {
       const t = Math.max(t0, Math.min(now, t0 + (x - X0) / (X1 - X0) * (now - t0)));
       let p = null;
@@ -3151,42 +2900,23 @@ class GttcPanel extends HTMLElement {
     });
   }
 
-  _hist7(days, ks) {
-    if (!ks.length) return this._histEmpty("chart-bar", "No days recorded yet");
-    const s = this._schedule;
-    const W = this._chartW(), H = 244, BY = 198, BH = 104, step = W / ks.length, bw = Math.min(56, step * 0.62);
-    const maxM = Math.max(240, ...ks.map(k => days[k].h + days[k].c));
-    const os = ks.map(k => days[k].o).filter(o => o != null);
-    const oMin = os.length ? Math.min(...os) - 2 : 0, oMax = os.length ? Math.max(...os) + 2 : 1;
-    const oy = o => +(44 - (o - oMin) / Math.max(1, oMax - oMin) * 28).toFixed(1);
-    let out = "", line = "";
-    ks.forEach((k, i) => {
-      const r = days[k], cx = +(step * i + step / 2).toFixed(1), isToday = k === this._dayKey();
-      const hh = r.h / maxM * BH, ch = r.c / maxM * BH;
-      if (r.c > 0) out += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${(BY - ch).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(3, ch).toFixed(1)}" rx="8" class="f-cool" style="opacity:${isToday ? .5 : .9}"/>`;
-      if (r.h > 0) out += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${(BY - ch - hh).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(3, hh).toFixed(1)}" rx="8" class="f-heat" style="opacity:${isToday ? .5 : .9}"/>`;
-      if (r.h + r.c === 0) out += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${BY - 3}" width="${bw.toFixed(1)}" height="3" rx="1.5" class="hs-zero"/>`;
-      out += this._svgT(cx, BY - ch - hh - 12, this._fmtH(r.h + r.c), 13, 800, "var(--primary-text)");
-      const dn = isToday ? "Now" : new Date(k + "T12:00").toLocaleDateString([], { weekday: "narrow" });
-      out += this._svgT(cx, BY + 22, dn, 12, isToday ? 800 : 600, isToday ? "var(--primary-text)" : "var(--secondary-text)");
-      if (r.o != null) {
-        line += `${line ? "L" : "M"}${cx} ${oy(r.o)} `;
-        out += `<circle cx="${cx}" cy="${oy(r.o)}" r="13" style="fill:${tempColor(r.o, s.temp_min, s.temp_max)};stroke:var(--card-bg);stroke-width:3px"/>`
-          + this._svgT(cx, oy(r.o), Math.round(r.o), 11, 800, tempInk(r.o, s.temp_min, s.temp_max));
-      }
-    });
-    const svg = `<svg class="hs-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Running time per day, last week, with the outside temperature">
-      <path d="${line}" class="hs-outline"/>${out}</svg>`;
-    return this._scrubWrap("d7", svg, (x) => {
-      const i = Math.max(0, Math.min(ks.length - 1, Math.floor(x / step)));
-      const k = ks[i], r = days[k], today = i === ks.length - 1;
-      return {
-        x: +(step * i + step / 2).toFixed(1),
-        t: [today ? "Today" : this._tipDay(k),
-          r.h > 0 || r.c === 0 ? `${this._fmtH(r.h)} heat` : null, r.c > 0 ? `${this._fmtH(r.c)} cool` : null,
-          r.o != null ? `${Math.round(r.o)}° outside` : "No outside reading"],
-      };
-    });
+  _hist7(days) {
+    const ks = [-6, -5, -4, -3, -2, -1, 0].map(n => this._dayKey(n)), got = ks.filter(k => days[k]);
+    const total = got.length ? got.reduce((a, k) => a + days[k].h + days[k].c, 0) : null;
+    const head = `<div class="sk-row"><span class="sk-sm grow">7 days</span><b class="sk-n3">${this._hrs(total)}</b></div>`;
+    if (!got.length) return `<section class="sk-card">${head}${this._histEmpty("chart-bar", "No days recorded yet")}</section>`;
+    const maxM = Math.max(120, ...got.map(k => days[k].h + days[k].c)), px = m => Math.max(4, Math.round(m / maxM * 104));
+    const cols = ks.map((k, i) => {
+      const r = days[k], today = i === 6;
+      const name = new Date(k + "T12:00").toLocaleDateString([], { weekday: "narrow" });
+      const bars = !r ? '<i class="hatch"></i>' : r.h + r.c === 0 ? '<i class="off"></i>'
+        : (r.h > 0 ? `<i class="heat" style="height:${px(r.h)}px"></i>` : "") + (r.c > 0 ? `<i class="cool" style="height:${px(r.c)}px"></i>` : "");
+      const tip = [today ? "Today" : this._tipDay(k), ...(!r ? ["No record"] : [
+        r.h > 0 || r.c === 0 ? `${this._fmtH(r.h)} heat` : null, r.c > 0 ? `${this._fmtH(r.c)} cool` : null,
+        r.o != null ? `${Math.round(r.o)}° outside` : "No outside reading"])].filter(Boolean);
+      return `<div class="hs-col ${today ? "on" : ""}" data-k="${k}" data-tip="${tip.join("|")}" role="img" aria-label="${tip.join(", ")}">${bars}<b>${name}</b><span>${r?.o != null ? `${Math.round(r.o)}°` : "—"}</span></div>`;
+    }).join("");
+    return `<section class="sk-card">${head}<div class="hs-scrub" data-scrub="d7"><div class="hs-week">${cols}</div><div class="hs-tip" hidden></div></div></section>`;
   }
 
   async _loadYearStats() {
@@ -3209,8 +2939,7 @@ class GttcPanel extends HTMLElement {
   }
 
   _renderHistoryYear() {
-    if (!this._yearStats) { this._loadYearStats(); return `<div class="status-loading"><ha-icon icon="mdi:loading"></ha-icon> Loading…</div>`; }
-    const s = this._schedule;
+    if (!this._yearStats) { this._loadYearStats(); return `<section class="sk-card"><div class="hs-empty">Loading…</div></section>`; }
     const days = this._runtimeDays();
     const keys = Object.keys(days).sort();
     const first = keys[0];
@@ -3221,9 +2950,7 @@ class GttcPanel extends HTMLElement {
     const MN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     const pad = n => String(n).padStart(2, "0");
     const mix = (hex, k) => {
-      const c = hex === "heat" ? [194, 65, 12] : [29, 95, 209];
-      const t = this.hasAttribute("dark") ? [26, 29, 35] : [244, 245, 247];
-      return `rgb(${c.map((v, j) => Math.round(t[j] + (v - t[j]) * k)).join(",")})`;
+      return `color-mix(in srgb, var(--sk-${hex}) ${Math.round(k * 100)}%, var(--sk-well))`;
     };
     // Every day: a square per day; no record and off are drawn differently
     const cal = months.map(([y, m]) => {
@@ -3259,7 +2986,7 @@ class GttcPanel extends HTMLElement {
     const TMIN = all.length ? Math.floor(Math.min(...all) / 10) * 10 : 30, TMAX = all.length ? Math.ceil(Math.max(...all) / 10) * 10 : 100;
     const ty = t => +(190 - (t - TMIN) / Math.max(1, TMAX - TMIN) * 170).toFixed(1);
     let tsvg = "";
-    for (let t = TMIN; t <= TMAX; t += 20) tsvg += `<line x1="40" y1="${ty(t)}" x2="${W}" y2="${ty(t)}" class="hs-grid"/>${this._svgT(32, ty(t), t + "°", 11, 600, "var(--secondary-text)", "end")}`;
+    for (let t = TMIN; t <= TMAX; t += 20) tsvg += `<line x1="40" y1="${ty(t)}" x2="${W}" y2="${ty(t)}" class="hs-grid"/>${this._svgT(32, ty(t), t + "°", 11, 600, "var(--sk-dim)", "end")}`;
     let msvg = "";
     const MAXH = Math.max(50, ...months.map(([y, m]) => {
       const p = `${y}-${pad(m)}-`;
@@ -3268,23 +2995,23 @@ class GttcPanel extends HTMLElement {
     months.forEach(([y, m], i) => {
       const x = cx(i), o = OUT[`${y}-${m}`], inn = IN[`${y}-${m}`];
       const cur = y === now.getFullYear() && m === now.getMonth() + 1;
-      const lab = (yy) => this._svgT(x, yy, MN[m - 1][0], 12, cur ? 800 : 600, cur ? "var(--primary-text)" : "var(--secondary-text)");
+      const lab = (yy) => this._svgT(x, yy, MN[m - 1][0], 12, cur ? 800 : 600, cur ? "var(--sk-ink)" : "var(--sk-dim)");
       tsvg += lab(212);
       if (o && o.mean != null) {
         tsvg += `<line x1="${x}" y1="${ty(o.max ?? o.mean)}" x2="${x}" y2="${ty(o.min ?? o.mean)}" class="hs-range"/>`;
         if (inn && inn.mean != null) tsvg += `<line x1="${x - 11}" y1="${ty(inn.mean)}" x2="${x + 11}" y2="${ty(inn.mean)}" class="hs-inside"/>`;
-        tsvg += `<circle cx="${x}" cy="${ty(o.mean)}" r="14" style="fill:${tempColor(o.mean, s.temp_min, s.temp_max)};stroke:var(--card-bg);stroke-width:3px"/>`
-          + this._svgT(x, ty(o.mean), Math.round(o.mean), 11, 800, tempInk(o.mean, s.temp_min, s.temp_max));
+        tsvg += `<circle cx="${x}" cy="${ty(o.mean)}" r="14" class="hs-out"/>`
+          + this._svgT(x, ty(o.mean), Math.round(o.mean), 11, 700, "var(--sk-card)");
       } else tsvg += `<line x1="${x}" y1="${ty((TMIN + TMAX) / 2) - 5}" x2="${x}" y2="${ty((TMIN + TMAX) / 2) + 5}" class="hs-nr"/>`;
       // Hours by month
       const p = `${y}-${pad(m)}-`, mk = keys.filter(k => k.startsWith(p));
-      msvg += this._svgT(x, 192, MN[m - 1][0], 12, cur ? 800 : 600, cur ? "var(--primary-text)" : "var(--secondary-text)");
+      msvg += this._svgT(x, 192, MN[m - 1][0], 12, cur ? 800 : 600, cur ? "var(--sk-ink)" : "var(--sk-dim)");
       if (!mk.length) { msvg += `<rect x="${x - 13}" y="132" width="26" height="36" rx="6" class="hs-nrbar"/>`; return; }
       const h = mk.reduce((a, k) => a + days[k].h, 0) / 60, c = mk.reduce((a, k) => a + days[k].c, 0) / 60;
       const hh = h / MAXH * 130, ch = c / MAXH * 130;
       if (c > 0) msvg += `<rect x="${x - 13}" y="${(168 - ch).toFixed(1)}" width="26" height="${Math.max(3, ch).toFixed(1)}" rx="6" class="f-cool"/>`;
       if (h > 0) msvg += `<rect x="${x - 13}" y="${(168 - ch - hh).toFixed(1)}" width="26" height="${Math.max(3, hh).toFixed(1)}" rx="6" class="f-heat"/>`;
-      msvg += this._svgT(x, 168 - ch - hh - 11, Math.round(h + c), 12, 800, "var(--primary-text)");
+      msvg += this._svgT(x, 168 - ch - hh - 11, Math.round(h + c), 12, 800, "var(--sk-ink)");
     });
     // Outside vs running: one dot per day
     // 40-90° and 15 h normally, wider when a day went past that
@@ -3293,8 +3020,8 @@ class GttcPanel extends HTMLElement {
     const mTop = Math.max(900, ...keys.map(k => Math.ceil(Math.max(days[k].h, days[k].c) / 180) * 180));
     const sx = o => +(36 + (o - oLo + 10) / (oHi - oLo + 15) * (W - 46)).toFixed(1), sy = m => +(186 - m / mTop * 170).toFixed(1);
     let ssvg = "";
-    for (const m of [0, mTop / 2, mTop]) ssvg += `<line x1="36" y1="${sy(m)}" x2="${W}" y2="${sy(m)}" class="hs-grid"/>${this._svgT(28, sy(m), m / 60 + "h", 11, 600, "var(--secondary-text)", "end")}`;
-    for (let o = oLo; o <= oHi; o += 10) ssvg += this._svgT(sx(o), 206, o + "°", 11, 600, "var(--secondary-text)");
+    for (const m of [0, mTop / 2, mTop]) ssvg += `<line x1="36" y1="${sy(m)}" x2="${W}" y2="${sy(m)}" class="hs-grid"/>${this._svgT(28, sy(m), m / 60 + "h", 11, 600, "var(--sk-dim)", "end")}`;
+    for (let o = oLo; o <= oHi; o += 10) ssvg += this._svgT(sx(o), 206, o + "°", 11, 600, "var(--sk-dim)");
     for (const k of keys) {
       const r = days[k];
       if (r.o == null) continue;
@@ -3333,28 +3060,29 @@ class GttcPanel extends HTMLElement {
       return { x: best.x, y: best.y, guide: false, t: [best.k === todayK ? "Today" : this._tipDay(best.k), `${Math.round(r.o)}° outside`,
         r.h + r.c < 1 ? "Off" : r.h >= r.c ? `${this._fmtH(r.h)} heat` : `${this._fmtH(r.c)} cool`] };
     };
+    const tile = (n, v, sub, col = "") => `<div class="sk-card sk-half"><span class="sk-sm">${n}</span><b class="sk-n3 ${col}">${v}</b><span class="sk-sm">${sub}</span></div>`;
     return `
-      <div class="hs-tiles hs-tiles-2">
-        ${this._histTile("fire", `${Math.round(H / 60)}h`, `Heat · since ${since}`, 1, "c-heat")}
-        ${this._histTile("snowflake", `${Math.round(C / 60)}h`, `Cool · since ${since}`, 1, "c-cool")}
-        ${this._histTile("thermometer-high", hot ? `${Math.round(hot.max)}°` : "—", `Hottest${hot ? " · " + mon(hot) : ""}`, 1)}
-        ${this._histTile("thermometer-low", cold ? `${Math.round(cold.min)}°` : "—", `Coldest${cold ? " · " + mon(cold) : ""}`, 1)}
+      <div class="hs-four">
+        ${tile("Heat", keys.length ? `${Math.round(H / 60)}<small>h</small>` : "—", since ? `Since ${since}` : "", "heat")}
+        ${tile("Cool", keys.length ? `${Math.round(C / 60)}<small>h</small>` : "—", since ? `Since ${since}` : "", "cool")}
+        ${tile("Hottest", hot ? `${Math.round(hot.max)}°` : "—", mon(hot))}
+        ${tile("Coldest", cold ? `${Math.round(cold.min)}°` : "—", mon(cold))}
       </div>
-      <section class="card hs-card">
-        <div class="hs-hrow"><b class="hs-h">Every day</b>
+      <section class="sk-card hs-y">
+        <div class="hs-hrow"><b class="sk-sm">Every day</b>
           <span class="hs-key"><i class="f-heatbg"></i>Heat<i class="f-coolbg"></i>Cool<i class="hs-c-off"></i>Off<i class="hs-c-nr"></i>No record</span></div>
         <div class="hs-scrub" data-scrub="cal"><div class="hs-cal">${cal}</div><div class="hs-tip" hidden></div></div>
       </section>
-      <section class="card hs-card">
-        <div class="hs-hrow"><b class="hs-h">Outside by month</b><span class="hs-key"><i class="hs-key-in"></i>Inside</span></div>
+      <section class="sk-card hs-y">
+        <div class="hs-hrow"><b class="sk-sm">Outside by month</b><span class="hs-key"><i class="hs-key-in"></i>Inside</span></div>
         ${this._scrubWrap("yout", `<svg class="hs-svg" viewBox="0 0 ${W} 222" role="img" aria-label="Monthly outside low, average and high, with the average inside">${tsvg}</svg>`, monthTip("out"))}
       </section>
-      <section class="card hs-card">
-        <b class="hs-h">Hours running</b>
+      <section class="sk-card hs-y">
+        <b class="sk-sm">Hours running</b>
         ${this._scrubWrap("yhrs", `<svg class="hs-svg" viewBox="0 0 ${W} 200" role="img" aria-label="Heating and cooling hours per month">${msvg}</svg>`, monthTip("hrs"))}
       </section>
-      <section class="card hs-card">
-        <b class="hs-h">Outside vs running</b>
+      <section class="sk-card hs-y">
+        <b class="sk-sm">Outside vs running</b>
         ${this._scrubWrap("ysc", `<svg class="hs-svg" viewBox="0 0 ${W} 216" role="img" aria-label="One dot per day: hours running against the outside average">${ssvg}</svg>`, dotTip)}
       </section>`;
   }
@@ -3365,137 +3093,67 @@ class GttcPanel extends HTMLElement {
 
   _settingsSections() {
     return [
-      { id: "goals", label: "Goals", keys: ["away_temp", "cooling_away_temp", "heat_cool_min_gap", "cooling_comfort"] },
-      { id: "range", label: "Range", keys: ["temp_min", "temp_max"] },
-      { id: "hold", label: "Changes", keys: ["manual_override_minutes"] },
-      { id: "season", label: "Season switch", keys: ["auto_season_switch", "seasonal_recommend_hours", "cool_lockout_temp", "heat_cool_min_gap", "heat_cool_settle_days"] },
+      { id: "goals", label: "Away", keys: ["away_temp", "cooling_away_temp", "heat_cool_min_gap", "cooling_comfort"] },
+      { id: "range", label: "Limits", keys: ["temp_min", "temp_max"] },
+      { id: "hold", label: "Hold", keys: ["manual_override_minutes"] },
+      { id: "season", label: "Season", keys: ["auto_season_switch", "seasonal_recommend_hours", "cool_lockout_temp", "heat_cool_min_gap", "heat_cool_settle_days"] },
       { id: "outside", label: "Outside", keys: ["outdoor_temp_sensor"] },
-      { id: "zones", label: "Rooms", keys: [] },
+      { id: "zones", label: "Floors", keys: [] },
       { id: "windows", label: "Windows", keys: [] },
-      { id: "chart", label: "Rooms on Now", keys: [] },
+      { id: "chart", label: "Rooms", keys: [] },
     ];
-  }
-
-  _toggle(on, attrs) {
-    return `<button class="st-sw ${on ? "on" : ""}" role="switch" aria-checked="${on}" ${attrs}><i></i></button>`;
   }
 
   _renderSettingsTab() {
     if (this._settingsLoading && !this._settingsData) {
-      return `<div class="status-loading"><ha-icon icon="mdi:loading"></ha-icon> Loading…</div>`;
+      return `<div class="sk-stack"><div class="sk-card sk-sm" role="status">Loading…</div></div>`;
     }
     if (!this._settingsData) {
-      return `
-        <div class="status-error-box">
-          <div class="status-error-msg">${this._ic("alert-circle-outline")}
-            ${this._settingsError ? `Failed to load: <code>${esc(this._settingsError)}</code>` : "No config data available."}</div>
-          <button class="btn btn-outline" id="settingsRetryBtn">Retry</button>
-        </div>`;
+      return `<div class="sk-stack"><div class="sk-card">
+        <div class="sk-note warn">${this._ic("alert-circle-outline")}<span>${this._settingsError ? `Settings didn't load: ${esc(this._settingsError)}` : "Settings didn't load"}</span></div>
+        <button type="button" class="sk-go" id="settingsRetryBtn">Try again</button></div></div>`;
     }
     const c = k => this._settingsData[k];
-    const s = this._schedule;
     const d = this._diagData || {};
-    const col = t => `background:${tempColor(t, s.temp_min, s.temp_max)};color:${tempInk(t, s.temp_min, s.temp_max)}`;
-    const off = d.zone_offset;
-    // What the room can actually reach when the wall stops at its range
-    const reach = k => {
-      const cap = off != null && c(k) != null ? this._wallCap(c(k) + off) : null;
-      if (cap == null) return "";
-      const hi = c(k) + off > cap;
-      const v = +(cap - off).toFixed(1);
-      return `<span class="st-cap">${this._ic(hi ? "format-vertical-align-top" : "format-vertical-align-bottom")}${hi ? "max" : "min"} ${v}°</span>`;
-    };
-    // The plan's own goals, across every day of the plan that runs
-    const planOn = !!d.schedule_enabled || !!this._schedule?.enabled;
-    const span = (f) => {
-      const v = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
-        .flatMap(day => this._getEntriesForDay(day)).map(f).filter(x => x != null);
-      if (!v.length) return null;
-      const lo = Math.min(...v), hi = Math.max(...v);
-      return lo === hi ? `${lo}°` : `${lo}–${hi}°`;
-    };
-    const heatPlan = span(e => e.target_temp);
-    const coolPlan = span(e => e.cooling_temp ?? c("cooling_comfort"));
-    const side = (ic, lbl, body, attrs) => `<button class="st-ss" ${attrs}><span class="st-sh">${this._ic(ic)}${lbl}</span>${body}</button>`;
-    const big = (t, ic) => `<b class="st-sv">${ic ? this._ic(ic) : ""}${t}</b>`;
-    const homeSide = (txt) => side("home-outline", "Home", planOn && txt ? big(txt, "calendar-blank-outline") : big("Off", "calendar-remove-outline"), `data-goto="schedule"`);
-    const strip = (cls, ic, lbl, home, away) => `<div class="st-strip ${cls}"><span class="st-sl">${this._ic(ic)}${lbl}</span>${home}${away}</div>`;
+    const show = (v, unit = "") => v == null || v === "" ? "—" : `${v}${unit}`;
+    const chev = this._ic("chevron-right");
+    const li = (ic, name, value, attrs) => `<button type="button" class="sk-li" ${attrs}>${this._ic(ic)}<b class="grow">${name}</b><span class="sk-v">${value}</span>${chev}</button>`;
+    const tog = (ic, name, on, attrs) => `<div class="sk-li sk-lt">${this._ic(ic)}<b class="grow">${name}</b><button type="button" class="sk-tg" role="switch" aria-label="${name}" aria-checked="${!!on}" ${attrs}></button></div>`;
+    const open = id => `data-set-open="${id}"`;
+    const vac = d.vacation_mode;
+    const until = vac && new Date(vac.end_dt).toLocaleDateString([], { month: "short", day: "numeric" });
     const hold = c("manual_override_minutes");
-    const holdTxt = hold >= 60 ? `${+(hold / 60).toFixed(1)}h` : `${hold}m`;
-    const row = (id, ic, t, sub, on, toggleAttrs) => `
-      <div class="st-row">
-        <button class="st-rowb" data-set-open="${id}"><span class="st-ri">${this._ic(ic)}</span>
-          <span class="st-rt"><b>${t}</b><span>${sub}</span></span></button>
-        ${this._toggle(on, toggleAttrs)}
-      </div>`;
-    const zones = c("zones") || [];
-    const outdoor = d.features?.outdoor_temp;
+    const holdTxt = hold == null ? "—" : hold >= 60 ? `${+(hold / 60).toFixed(1)}h` : `${hold}m`;
+    const outside = d.features?.outdoor_temp;
     return `
-      <div class="st">
-        <section class="card st-card" aria-label="Goals">
-          <div class="st-h">${this._ic("thermometer")}<b>Goals</b></div>
-          ${strip("st-heat", "fire", "Heat",
-            homeSide(heatPlan),
-            side("bag-suitcase-outline", "Away", big(`${c("away_temp")}°`) + reach("away_temp"), `data-set-open="goals"`))}
-          ${strip("st-cool", "snowflake", "Cool",
-            homeSide(coolPlan),
-            side("bag-suitcase-outline", "Away", big(`${c("cooling_away_temp")}°`) + reach("cooling_away_temp"), `data-set-open="goals"`))}
-          ${strip("st-both", "swap-horizontal", "Both",
-            side("home-outline", "Home", big(planOn ? "Plan" : "Off", planOn ? "calendar-blank-outline" : "calendar-remove-outline")
-              + `<span class="st-cap">${this._ic("arrow-left-right")}${c("heat_cool_min_gap") ?? 3}° apart</span>`, `data-set-open="goals"`),
-            side("bag-suitcase-outline", "Away", `<b class="st-sv"><span class="c-heat">${c("away_temp")}</span><i class="st-bandi"></i><span class="c-cool">${c("cooling_away_temp")}</span></b>` + reach("cooling_away_temp"), `data-set-open="goals"`))}
-        </section>
-        <div class="st-two">
-          <button class="card st-card st-mini" data-set-open="range">
-            <div class="st-h">${this._ic("thermometer-lines")}<b>Range</b></div>
-            <div class="st-pic"><span class="st-end" style="${col(c("temp_min"))}">${c("temp_min")}</span>
-              <i class="st-grad"></i><span class="st-end" style="${col(c("temp_max"))}">${c("temp_max")}</span></div>
-            <span class="st-sub">Goals stay inside</span>
-          </button>
-          <button class="card st-card st-mini" data-set-open="hold">
-            <div class="st-h">${this._ic("timer-outline")}<b>Changes</b></div>
-            <div class="st-pic"><span class="st-end st-end-warm">${this._ic("hand-back-right-outline")}</span>
-              <i class="st-dash"></i><b class="st-mid">${holdTxt}</b><i class="st-dash"></i>
-              <span class="st-end st-end-plain">${this._ic("calendar-blank-outline")}</span></div>
-            <span class="st-sub">Then back to plan</span>
-          </button>
+      <div class="sk-stack st-page">
+        <div class="st-cols">
+          ${this._awayCard()}
+          <section class="sk-card st-list" aria-label="Plan">
+            ${tog("calendar-blank-outline", "Follow plan", d.schedule_enabled, `data-auto-toggle="schedule" data-on="${d.schedule_enabled ? 1 : 0}"`)}
+            ${vac
+              ? `<div class="sk-li sk-lt">${this._ic("bag-suitcase-outline")}<b class="grow">Vacation</b><span class="sk-v">Until ${until}</span><button type="button" class="st-stop" id="clearVacationBtn" aria-label="End vacation">End</button></div>`
+              : li("bag-suitcase-outline", "Vacation", "Off", `id="setVacationBtn"`)}
+            ${li("hand-back-right-outline", "Hold", holdTxt, open("hold"))}
+            ${li("thermometer-lines", "Limits", c("temp_min") == null || c("temp_max") == null ? "—" : `${c("temp_min")}–${c("temp_max")}°`, open("range"))}
+          </section>
+          <section class="sk-card st-list" aria-label="Season">
+            ${tog("swap-horizontal", "Auto season", c("auto_season_switch"), `data-cfg-now="auto_season_switch"`)}
+            ${li("timer-outline", "Switch after", show(c("seasonal_recommend_hours"), "h"), open("season"))}
+            ${li("snowflake-off", "AC off below", show(c("cool_lockout_temp"), "°"), open("season"))}
+            ${li("arrow-expand-horizontal", "Keep apart", show(c("heat_cool_min_gap"), "°"), open("season"))}
+            ${li("calendar-check-outline", "Settle", show(c("heat_cool_settle_days"), c("heat_cool_settle_days") === 1 ? " day" : " days"), open("season"))}
+          </section>
+          <section class="sk-card st-list" aria-label="House">
+            ${li("home-outline", "Floors", (c("zones") || []).length, open("zones"))}
+            ${li("thermometer", "Rooms", (c("rooms") || []).length, open("chart"))}
+            ${li("window-closed-variant", "Windows", (c("window_sensors") || []).length, open("windows"))}
+            ${li("weather-partly-cloudy", "Outside", outside != null ? `${Math.round(outside)}°` : "—", open("outside"))}
+          </section>
         </div>
-        <section class="card st-card" aria-label="Season switch">
-          <div class="st-h">${this._ic("swap-horizontal")}<b>Season switch</b><span class="st-grow"></span>
-            <span class="st-sub">Auto</span>${this._toggle(!!c("auto_season_switch"), `data-cfg-now="auto_season_switch"`)}</div>
-          <button class="st-path" data-set-open="season">
-            <span class="st-pp st-pp-heat">${this._ic("fire")}Heat</span>
-            <span class="st-arrow">${this._ic("timer-outline")}<b>${c("seasonal_recommend_hours")}h</b><i></i></span>
-            <span class="st-pp st-pp-cool">${this._ic("snowflake")}Cool</span>
-          </button>
-          <span class="st-label">While in Both</span>
-          <div class="st-three">
-            <button class="st-mt" data-set-open="season">${this._ic("snowflake-off")}<b>${c("cool_lockout_temp")}°</b><span>AC off below</span></button>
-            <button class="st-mt" data-set-open="season">${this._ic("arrow-expand-horizontal")}<b>${c("heat_cool_min_gap")}°</b><span>Kept apart</span></button>
-            <button class="st-mt" data-set-open="season">${this._ic("calendar-check-outline")}<b>${c("heat_cool_settle_days")}d</b><span>Then one mode</span></button>
-          </div>
-        </section>
-        <section class="card st-card st-rows" aria-label="Automatic">
-          <div class="st-h">${this._ic("lightbulb-outline")}<b>Automatic</b></div>
-          ${row("plan", "calendar-blank-outline", "Follow the plan", "Goals change on schedule", !!d.schedule_enabled, `data-auto-toggle="schedule" data-on="${d.schedule_enabled ? 1 : 0}"`)}
-          <div class="st-row">
-            <button class="st-rowb" ${d.vacation_mode ? `id="clearVacationBtn"` : `id="setVacationBtn"`}><span class="st-ri">${this._ic("airplane")}</span>
-              <span class="st-rt"><b>${d.vacation_mode ? "Away until " + new Date(d.vacation_mode.end_dt).toLocaleDateString([], { month: "short", day: "numeric" }) : "Away for a while"}</b><span>${d.vacation_mode ? "Tap to come home" : "Away goals until a date"}</span></span></button>
-          </div>
-        </section>
-        <section class="card st-card" aria-label="House">
-          <div class="st-h">${this._ic("home-outline")}<b>House</b></div>
-          <div class="st-three st-four">
-            <button class="st-mt" data-set-open="zones">${this._ic("map-marker-outline")}<b>${zones.length}</b><span>Rooms</span></button>
-            <button class="st-mt" data-set-open="windows">${this._ic("window-closed-variant")}<b>${(c("window_sensors") || []).length}</b><span>Windows</span></button>
-            <button class="st-mt" data-set-open="outside">${this._ic("thermometer")}<b>${outdoor != null ? Math.round(outdoor) + "°" : "—"}</b><span>Outside</span></button>
-            <button class="st-mt" data-set-open="chart">${this._ic("chart-line")}<b>${(c("rooms") || []).length}</b><span>On Now</span></button>
-          </div>
-        </section>
       </div>
       ${this._renderEntityDatalists()}
-      ${this._setSheet ? this._renderSettingsSheet() : ""}
-      ${this._setSheet ? "" : this._saveBarMarkup()}`;
+      ${this._setSheet ? this._renderSettingsSheet() : this._saveBarMarkup()}`;
   }
 
   _saveBarMarkup() {
@@ -3512,35 +3170,35 @@ class GttcPanel extends HTMLElement {
   _renderSettingsSheet() {
     const id = this._setSheet;
     const sec = this._settingsSections().find(x => x.id === id);
-    let body = "", title = sec?.label || "", icon = "cog-outline";
+    let body = "", title = sec?.label || "";
     switch (id) {
       case "goals":
-        icon = "thermometer"; title = "Goals";
-        body = this._numField("away_temp", "Heat · Away", "", { min: 32, max: 100 })
-          + this._numField("cooling_away_temp", "Cool · Away", "", { min: 60, max: 90 })
-          + this._settingsClampWarning("cooling_away_temp", "Cool · Away")
-          + this._numField("heat_cool_min_gap", "Both · keep apart", "", { min: 0, max: 10, step: 0.5 })
-          + this._numField("cooling_comfort", "Cool · backup", "Plan blocks with no cool goal", { min: 60, max: 85 })
-          + this._settingsClampWarning("cooling_comfort", "Cool · backup");
+        title = "Away";
+        body = this._numField("away_temp", "Heat", "", { min: 32, max: 100 })
+          + this._numField("cooling_away_temp", "Cool", "", { min: 60, max: 90 })
+          + this._settingsClampWarning("cooling_away_temp", "Cool")
+          + this._numField("heat_cool_min_gap", "Keep apart", "", { min: 0, max: 10, step: 0.5 })
+          + this._numField("cooling_comfort", "Backup cool goal", "Plan blocks with no cool goal", { min: 60, max: 85 })
+          + this._settingsClampWarning("cooling_comfort", "Backup cool goal");
         break;
       case "range":
-        icon = "thermometer-lines";
+        
         body = this._numField("temp_min", "Never below", "", { min: 32, max: 99 }) + this._numField("temp_max", "Never above", "", { min: 33, max: 100 });
         break;
       case "hold":
-        icon = "timer-outline"; title = "Your changes last";
-        body = this._rangeField("manual_override_minutes", "Then back to plan", "", { min: 15, max: 480, step: 15, suffix: " min" });
+        title = "Hold";
+        body = this._rangeField("manual_override_minutes", "Back to plan after", "", { min: 15, max: 480, step: 15, suffix: " min" });
         break;
       case "season":
-        icon = "swap-horizontal";
-        body = this._boolField("auto_season_switch", "Switch by itself", "")
-          + this._rangeField("seasonal_recommend_hours", "Wait before switching", "", { min: 1, max: 72, step: 1, suffix: "h" })
-          + this._numField("cool_lockout_temp", "Both · AC off below", "Outside", { min: 30, max: 70, step: 1 })
-          + this._numField("heat_cool_min_gap", "Both · keep apart", "", { min: 0, max: 10, step: 0.5 })
-          + this._rangeField("heat_cool_settle_days", "Both · then one mode after", "", { min: 1, max: 30, step: 1, suffix: " d" });
+        
+        body = this._boolField("auto_season_switch", "Auto season", "")
+          + this._rangeField("seasonal_recommend_hours", "Switch after", "", { min: 1, max: 72, step: 1, suffix: "h" })
+          + this._numField("cool_lockout_temp", "AC off below", "Outside temperature", { min: 30, max: 70, step: 1 })
+          + this._numField("heat_cool_min_gap", "Keep apart", "", { min: 0, max: 10, step: 0.5 })
+          + this._rangeField("heat_cool_settle_days", "Settle after", "", { min: 1, max: 30, step: 1, suffix: " d" });
         break;
       case "outside": {
-        icon = "thermometer"; title = "Outside sensor";
+        title = "Outside";
         const sensor = this._cfg("outdoor_temp_sensor") || "";
         body = this._row("outdoor_temp_sensor", "Sensor", "", `
           <input type="text" class="set-entity" id="cfg-outdoor_temp_sensor" data-cfg="outdoor_temp_sensor" data-kind="entity"
@@ -3548,20 +3206,19 @@ class GttcPanel extends HTMLElement {
           <span class="set-reading" id="cfg-outdoor_temp_sensor-state">${this._entityReading(sensor)}</span>`);
         break;
       }
-      case "zones": icon = "map-marker-outline"; body = this._renderSettingsZonesCard(this._settingsData); break;
-      case "windows": icon = "window-closed-variant"; body = this._renderSettings_windows(); break;
-      case "chart": icon = "chart-line"; body = this._renderSettings_chart(); break;
+      case "zones": body = this._renderSettingsZonesCard(this._settingsData); break;
+      case "windows": body = this._renderSettings_windows(); break;
+      case "chart": body = this._renderSettings_chart(); break;
       default: body = "";
     }
     return `
-      <div class="sx-scrim" id="stScrim"></div>
-      <aside class="sx-drawer st-sheet" role="dialog" aria-label="${title}">
-        <i class="sx-grab"></i>
-        <div class="sx-drh">${this._ic(icon)}<b class="sx-title">${title}</b>
-          <button class="sx-round" id="stClose" aria-label="Close">${this._ic("close")}</button></div>
-        <div class="sx-drb st-body">${body}</div>
+      <div class="sk-scrim" id="stScrim"></div>
+      <div class="sk-sheet" data-sheet="set-${id}" role="dialog" aria-modal="true" aria-label="${title}">
+        <div class="sk-grab"></div>
+        <div class="sk-row"><b class="sk-n2 grow">${title}</b><button type="button" class="sk-rd" id="stClose" aria-label="Close">${this._ic("close")}</button></div>
+        <div class="st-body">${body}</div>
         ${sec && sec.keys.length ? this._saveBarMarkup() : ""}
-      </aside>`;
+      </div>`;
   }
 
   async _cfgNow(key, value) {
@@ -3593,6 +3250,164 @@ class GttcPanel extends HTMLElement {
     const close = () => { this._setSheet = null; this._editingZoneId = null; this._zoneFormData = null; this._render(); };
     this._addClick("stClose", close);
     this._addClick("stScrim", close);
+  }
+
+  // The dial runs from the lowest goal allowed to the highest. The solid arc is
+  // where the heat runs up to (and, in Both or Cool, where the AC starts); the
+  // knob is the reading, whole degrees in the middle.
+  _nowDial(o) {
+    const s = this._schedule, LO = s.temp_min, HI = s.temp_max, R = 113, C = 135;
+    const cl = v => Math.max(LO, Math.min(HI, v));
+    const deg = v => (cl(v) - LO) / Math.max(1, HI - LO) * 240;
+    const pt = v => { const a = (150 + deg(v)) * Math.PI / 180; return [C + R * Math.cos(a), C + R * Math.sin(a)]; };
+    const f = n => n.toFixed(1);
+    const arc = (a, b, col) => {
+      const p = pt(a), q = pt(b);
+      return `<path d="M${f(p[0])} ${f(p[1])}A${R} ${R} 0 ${deg(b) - deg(a) > 180 ? 1 : 0} 1 ${f(q[0])} ${f(q[1])}" fill="none" stroke="var(${col})" stroke-width="18" stroke-linecap="round"/>`;
+    };
+    let g = arc(LO, HI, "--sk-track");
+    if (o.mode === "band") g += arc(LO, Math.max(o.lo, LO + .05), "--sk-heat") + arc(Math.min(o.hi, HI - .05), HI, "--sk-cool");
+    else if (o.mode === "heat" && o.lo != null) g += arc(LO, Math.max(o.lo, LO + .05), "--sk-heat");
+    else if (o.mode === "cool" && o.lo != null) g += arc(Math.min(o.lo, HI - .05), HI, "--sk-cool");
+    if (o.cur != null) {
+      const r = pt(o.cur);
+      g += `<circle cx="${f(r[0])}" cy="${f(r[1])}" r="12" fill="var(--sk-card)" stroke="var(--sk-ink)" stroke-width="5"/>`;
+    }
+    const ST = { heating: ["Heating", "--sk-heatt"], cooling: ["Cooling", "--sk-coolt"], idle: ["Idle", "--sk-dim"], off: ["Off", "--sk-dim"], fan: ["Fan", "--sk-dim"] };
+    const [word, col] = ST[o.act] || ["", "--sk-dim"];
+    return `<div class="sk-dial">
+      <svg viewBox="0 0 270 270" role="img" aria-label="${o.cur != null ? `Inside ${o.cur.toFixed(1)} degrees` : "No reading"}">${g}</svg>
+      <div class="sk-dc"><b>${o.cur != null ? `${Math.round(o.cur)}°` : "—"}</b><span style="color:var(${col})">${o.cur == null ? "No reading" : word}</span></div>
+      <span class="sk-end" style="left:24px">${LO}°</span><span class="sk-end" style="right:24px">${HI}°</span></div>`;
+  }
+
+  // One row of pills. items: [html, attributes, on, class when on]
+  _seg(label, items) {
+    return `<div class="sk-seg" role="group" aria-label="${label}">${items.map(([t, at, on, c = "on"]) =>
+      `<button type="button" class="${on ? `on ${c}` : ""}" aria-pressed="${!!on}" ${at}>${t}</button>`).join("")}</div>`;
+  }
+
+  _isWide() { return (window.innerWidth || 0) >= 1000; }
+
+  // How strongly a goal is tinted: the lowest heat goal in any plan is the
+  // palest, the highest the deepest. Cooling runs the other way, colder is deeper.
+  _tone(t, cool) {
+    if (t == null) return "var(--sk-track)";
+    const c = this._toneCache = this._toneCache || {};
+    const k = cool ? "c" : "h";
+    if (!c[k]) {
+      const v = this._planKeys().flatMap(p => DAYS_ORDERED.flatMap(d => this._planDayList(p, d)))
+        .map(e => cool ? this._coolOf(e) : e.target_temp).filter(x => x != null).map(Number);
+      c[k] = v.length ? [Math.min(...v), Math.max(...v)] : [t, t];
+    }
+    const [a, b] = c[k];
+    let q = b > a ? Math.max(0, Math.min(1, (t - a) / (b - a))) : .5;
+    if (cool) q = 1 - q;
+    return `color-mix(in srgb, var(${cool ? "--sk-cool" : "--sk-heat"}) ${Math.round(16 + q * 34)}%, var(--sk-card))`;
+  }
+
+  _nowRoomTiles(d) {
+    const rooms = this._nowRooms();
+    const out = d.features?.outdoor_temp, outId = d.entity_ids?.outdoor_temp;
+    this._ensureRoomHist();
+    const tile = (at, n, t, x) => `<button type="button" class="sk-room" ${at}><span>${esc(n)}</span><b>${t == null ? "—" : `${Math.round(t)}°`}</b>${this._roomSpark(x)}</button>`;
+    return `<section class="sk-card sk-tight"><div class="sk-rooms">
+      ${rooms.map(x => tile(`data-room-open="${x.i}" aria-label="${esc(x.r.name)}, ${x.t == null ? "no reading" : `${x.t.toFixed(1)} degrees`}"`, x.r.name, x.t, { ...x, col: "var(--sk-ink)" })).join("")}
+      ${rooms.length ? "" : `<button type="button" class="sk-room" data-open-rooms><span>Rooms</span><b>${this._ic("plus")}</b></button>`}
+      ${outId || out != null ? tile(outId ? `data-info="${esc(outId)}" aria-label="Outside, ${out == null ? "no reading" : `${Number(out).toFixed(1)} degrees`}"` : "disabled", "Outside", out, { t: out, r: { temp: outId }, col: "var(--sk-rain)" }) : ""}
+    </div></section>`;
+  }
+
+  // Every room on one 24h chart, with humidity: opened from a room tile. A tap
+  // on a row lights its line; the lit room's own history is behind the button.
+  _renderRoomSheet() {
+    if (!this._roomSheet || !this._diagData) return "";
+    const rooms = this._nowRooms();
+    if (!rooms.length) return "";
+    this._ensureRoomHist();
+    const g = this._nowGoal(this._diagData);
+    return `<div class="sk-scrim" id="rmScrim"></div>
+      <div class="sk-sheet" data-sheet="rooms" role="dialog" aria-modal="true" aria-label="Rooms">
+        <div class="sk-grab"></div>
+        <div class="sk-pin" id="nwChartCard">
+          <div class="sk-row"><b class="sk-t grow" id="nwChartT">Rooms</b><b class="sk-n2" id="nwChartV"></b>
+            <button type="button" class="sk-rd" id="rmInfo" aria-label="Room history" hidden>${this._ic("chart-line")}</button>
+            <button type="button" class="sk-rd" id="rmClose" aria-label="Close">${this._ic("close")}</button></div>
+          ${this._roomChart(rooms, g.off || g.lo == null ? null : g.lo)}
+        </div>
+        <div class="sk-list">${rooms.map(x => `
+          <button type="button" class="nw-rrow sk-li" data-room="${x.i}" data-info="${esc(x.r.temp)}" style="--c:${x.col}">
+            <span class="sw${x.t == null ? " off" : ""}"></span>
+            <b class="nm grow">${esc(x.r.name)}</b>
+            <span class="sk-sm">${x.via ? `via ${esc(x.via)}` : x.hu != null ? `${Math.round(x.hu)}% humidity` : x.t == null ? "not reporting" : ""}</span>
+            <span class="rv${x.t == null ? " off" : ""}">${x.t == null ? (x.off ? "offline" : "—") : `${x.t.toFixed(1)}°`}</span>
+          </button>`).join("")}</div>
+      </div>`;
+  }
+
+  // Everything the week needs only now and then.
+  _renderMoreSheet(plan) {
+    const s = this._schedule;
+    const custom = plan && s.presets?.[plan] && !s.presets[plan].is_builtin;
+    const li = (id, ic, label, dis = false) => `<button type="button" class="sk-li" id="${id}" ${dis ? "disabled" : ""}>${this._ic(ic)}<b class="grow">${label}</b></button>`;
+    return `<div class="sk-scrim" id="moreScrim"></div>
+      <div class="sk-sheet" data-sheet="more" role="dialog" aria-modal="true" aria-label="More">
+        <div class="sk-grab"></div>
+        <div class="sk-row"><b class="sk-n2 grow">${esc(this._planLabel(plan))}</b><button type="button" class="sk-rd" id="moreClose" aria-label="Close">${this._ic("close")}</button></div>
+        ${plan ? "" : `<div class="sx-basemode">${this._renderScheduleMode()}</div>`}
+        <div class="sk-list" id="moreList">
+          ${li("redoBtn", "redo", "Redo", !s.can_redo)}
+          ${li("createPresetBtn", "plus", "New plan")}
+          ${custom ? li("renamePresetBtn", "pencil-outline", "Rename") + li("deletePresetBtn", "delete-outline", "Delete plan") : ""}
+          ${li("exportBtn", "export-variant", "Export")}
+          ${li("importBtn", "import", "Import")}
+        </div>
+      </div>`;
+  }
+
+  // Minutes run, big number and small unit; a day not recorded is a dash
+  _hrs(min) {
+    if (min == null || isNaN(min)) return "—";
+    return min >= 60 ? `${(min / 60).toFixed(1)}<small>h</small>` : `${Math.round(min)}<small>min</small>`;
+  }
+
+  _moreInfo(id) {
+    this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
+  }
+
+  // Screens that carry the 24-hour chart
+  _charts() {
+    return this._activeMainTab === "history" || (this._activeMainTab === "now" && this._isWide());
+  }
+
+  // The last 24 hours: inside, goal and when it ran. Also on Now on a desktop.
+  _histDay() {
+    this._ensureHistory();
+    const td = this._runtimeData?.today;
+    const min = (this._isCooling() ? td?.cooling_min : this._isHeatCool() && td?.heating_min != null ? td.heating_min + (td.cooling_min || 0) : td?.heating_min) ?? null;
+    return `<section class="sk-card"><div class="sk-row"><span class="sk-sm grow">Today</span><b class="sk-n3">${this._hrs(min)}</b></div>${this._hist24()}</section>`;
+  }
+
+  // The two away goals on the house's own range, with a note where the wall
+  // thermostat's range stops a room short of one
+  _awayCard() {
+    const c = k => this._settingsData[k];
+    const heat = c("away_temp"), cool = c("cooling_away_temp"), lo = c("temp_min"), hi = c("temp_max");
+    const off = this._diagData?.zone_offset;
+    const reach = (k, label) => {
+      const cap = off != null && c(k) != null ? this._wallCap(c(k) + off) : null;
+      if (cap == null) return "";
+      return `<span class="sk-note warn">${this._ic("alert-circle-outline")}<span>${label} away reaches ${+(cap - off).toFixed(1)}° at ${c(k) + off > cap ? "most" : "least"}</span></span>`;
+    };
+    const ranged = lo != null && hi != null && hi > lo;
+    const x = t => Math.max(0, Math.min(100, (t - lo) / (hi - lo) * 100)).toFixed(1);
+    const knob = t => t == null ? "" : `<i class="k" style="left:${x(t)}%"></i>`;
+    return `<button type="button" class="sk-card st-away" data-set-open="goals">
+        <span class="sk-row"><span class="sk-sm grow">Away</span><b class="sk-n3"><span class="h">${heat ?? "—"}</span><em>–</em><span class="c">${cool ?? "—"}°</span></b></span>
+        ${ranged ? `<span class="st-tr">${heat == null ? "" : `<i class="h" style="width:${x(heat)}%"></i>`}${cool == null ? "" : `<i class="c" style="left:${x(cool)}%"></i>`}${knob(heat)}${knob(cool)}</span>
+        <span class="sk-row st-ends"><span class="grow">${lo}°</span><span>${hi}°</span></span>` : ""}
+        ${reach("away_temp", "Heat")}${reach("cooling_away_temp", "Cool")}
+      </button>`;
   }
 
   _styles() {
@@ -4477,6 +4292,331 @@ class GttcPanel extends HTMLElement {
       .rm-add { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
       .rm-add .win-input { font-size: 16px; }
       .st-three.st-four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+      /* ── v2.19: the Skylight look ─────────────────────────────────────────
+         Same tokens as the house dashboard. The older names above are pointed
+         at them, so sheets and dialogs that still use those follow along. */
+      :host {
+        --sk-bg: #EEF2F7; --sk-card: #FFFFFF; --sk-well: #F2F4F8; --sk-ink: #111827; --sk-on: #FFFFFF;
+        --sk-dim: #5B6577; --sk-line: #dfe4ec; --sk-al: #8a4f00; --sk-albg: #ffecc9;
+        --sk-heat: #E8590C; --sk-cool: #0C8599; --sk-heatt: #A83C00; --sk-coolt: #0A6474; --sk-rain: #1d6fc4;
+        --sk-shadow: 0 1px 2px rgba(16,24,40,.05), 0 14px 34px -18px rgba(16,24,40,.22);
+        --sk-track: #E6EAF1; --sk-scrim: rgba(17,24,39,.38);
+        --gt-ground: var(--sk-bg); --gt-surface: var(--sk-card); --gt-ink: var(--sk-ink); --gt-ink2: var(--sk-dim);
+        --gt-line: var(--sk-line); --gt-accent: var(--sk-ink); --gt-heat: var(--sk-heatt); --gt-cool: var(--sk-coolt); --gt-track: var(--sk-track);
+        --primary: var(--sk-ink); --primary-text: var(--sk-ink); --secondary-text: var(--sk-dim);
+        --card-bg: var(--sk-card); --divider: var(--sk-line); --bg: var(--sk-well);
+        background: var(--sk-bg); color: var(--sk-ink); font-variant-numeric: tabular-nums;
+      }
+      :host([dark]) {
+        --sk-bg: #0A0E17; --sk-card: #131A26; --sk-well: #1A2231; --sk-ink: #EDF1F7; --sk-on: #0A0E17;
+        --sk-dim: #93A0B4; --sk-line: #2a3344; --sk-al: #FFB547; --sk-albg: #2b2317;
+        --sk-heat: #ff9557; --sk-cool: #56D4E4; --sk-heatt: #ff9557; --sk-coolt: #56D4E4; --sk-rain: #6CC0FF;
+        --sk-shadow: 0 0 0 1px rgba(255,255,255,.03), 0 18px 40px -24px rgba(0,0,0,.8);
+        --sk-track: #242E40; --sk-scrim: rgba(0,0,0,.6);
+        --gt-ground: var(--sk-bg); --gt-surface: var(--sk-card); --gt-ink: var(--sk-ink); --gt-ink2: var(--sk-dim);
+        --gt-line: var(--sk-line); --gt-accent: var(--sk-ink); --primary: var(--sk-ink); --error: #ff8a80;
+      }
+      .panel { max-width: 1180px; padding: 22px 14px 32px; font-size: 15px; font-weight: 600; }
+      .content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+      .panel button { font-family: inherit; }
+      .sk-hd { padding: 0 6px; margin: 0 0 14px; }
+      .sk-hd h1 { margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -.03em; line-height: 1.15; }
+      .sk-sm { font-size: 13px; font-weight: 600; color: var(--sk-dim); }
+      .sk-card { display: block; background: var(--sk-card); border-radius: 24px; padding: 18px; box-shadow: var(--sk-shadow); min-width: 0; box-sizing: border-box; }
+      .sk-tight { padding: 14px; }
+      .sk-stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+      .sk-now { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+      .sk-row { display: flex; align-items: center; gap: 10px; }
+      .grow { flex: 1; min-width: 0; }
+      .sk-t { font-size: 17px; font-weight: 700; letter-spacing: -.01em; overflow-wrap: anywhere; }
+      .sk-n2 { font-size: 22px; font-weight: 650; letter-spacing: -.02em; }
+      .sk-n3 { font-size: 40px; font-weight: 700; letter-spacing: -.03em; line-height: 1; }
+      .sk-n2.dim, .sk-n3.dim { color: var(--sk-dim); }
+
+      .sk-seg { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); background: var(--sk-well); border-radius: 999px; padding: 4px; }
+      .sk-seg button { height: 44px; border: 0; border-radius: 999px; background: none; color: var(--sk-dim); font-size: 13px; font-weight: 650; padding: 0 6px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .sk-seg button.on { background: var(--sk-ink); color: var(--sk-on); cursor: default; }
+      .sk-seg button.on.heat { background: var(--sk-heatt); }
+      .sk-seg button.on.cool { background: var(--sk-coolt); }
+      .sk-pm, .sk-rd { display: grid; place-items: center; flex: none; border: 0; border-radius: 50%; background: var(--sk-well); color: var(--sk-ink); cursor: pointer; padding: 0; }
+      .sk-pm { width: 56px; height: 56px; }
+      .sk-rd { width: 44px; height: 44px; }
+      .sk-rd[hidden] { display: none; }
+      .sk-rd.solid { background: var(--sk-ink); color: var(--sk-on); }
+      .sk-pm:disabled, .sk-rd:disabled { opacity: .35; cursor: default; }
+      .panel button:focus-visible, .panel [role="slider"]:focus-visible { outline: 3px solid var(--sk-rain); outline-offset: 2px; }
+      .sk-pm, .sk-rd, .sk-room, .sk-seg button, .sk-plan, .sk-go { transition: transform .12s ease; }
+      .sk-pm:active, .sk-rd:active, .sk-room:active, .sk-plan:active, .sk-go:active { transform: scale(.95); }
+      .hatch { background: repeating-linear-gradient(135deg, var(--sk-line) 0 2px, transparent 2px 8px); }
+
+      .sk-dial { position: relative; width: 270px; height: 218px; margin: 0 auto; }
+      .sk-dial svg { position: absolute; inset: 0 auto auto 0; width: 270px; height: 270px; pointer-events: none; }
+      .sk-dc { position: absolute; left: 0; right: 0; top: 84px; text-align: center; }
+      .sk-dc b { display: block; font-size: 64px; line-height: 1; font-weight: 700; letter-spacing: -.04em; padding-left: .2em; }
+      .sk-dc span { display: block; font-size: 13px; margin-top: 6px; }
+      .sk-end { position: absolute; top: 206px; font-size: 11px; color: var(--sk-dim); }
+      .sk-main > .sk-row { justify-content: space-between; }
+      .sk-goal { text-align: center; }
+      .sk-goal > b { display: flex; align-items: baseline; justify-content: center; font-size: 40px; line-height: 1; font-weight: 700; letter-spacing: -.03em; }
+      .sk-goal .heat { color: var(--sk-heatt); }
+      .sk-goal .cool { color: var(--sk-coolt); }
+      .sk-goal .dim, .sk-goal i { color: var(--sk-dim); font-style: normal; font-weight: 500; }
+      .sk-goal b button { font: inherit; letter-spacing: inherit; border: 0; background: none; padding: 6px 4px; margin: -6px 0; border-radius: 12px; cursor: pointer; border-bottom: 3px solid transparent; }
+      .sk-goal b button.on { border-bottom-color: currentColor; }
+      .sk-goal small { display: block; font-size: 10px; letter-spacing: .08em; color: var(--sk-dim); margin-top: 6px; }
+      .sk-hold { display: flex; align-items: center; gap: 10px; background: var(--sk-well); border-radius: 999px; min-height: 48px; padding: 0 2px 0 16px; font-size: 13px; }
+      .sk-hold b { flex: 1; font-weight: 650; }
+      .sk-hold button { width: 44px; height: 44px; border: 0; background: none; color: var(--sk-ink); display: grid; place-items: center; cursor: pointer; border-radius: 50%; }
+
+      .sk-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 0 18px; background: var(--sk-albg); color: var(--sk-al); border-radius: 20px; min-height: 52px; padding: 4px 18px; font-size: 13px; }
+      .sk-al { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; }
+      .sk-al b { font-weight: 650; }
+      .sk-al button { min-height: 44px; border: 0; background: none; color: inherit; font-size: 13px; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; padding: 0 4px; }
+
+      .sk-rooms { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+      .sk-room { display: flex; flex-direction: column; text-align: left; border: 0; background: var(--sk-well); color: var(--sk-ink); border-radius: 17px; padding: 12px 12px 10px; min-height: 92px; min-width: 0; cursor: pointer; font-weight: 600; }
+      .sk-room > span:first-child { font-size: 12px; line-height: 1.25; color: var(--sk-dim); overflow-wrap: anywhere; }
+      .sk-room b { font-size: 22px; font-weight: 650; letter-spacing: -.02em; margin-top: 2px; }
+      .sk-spk { display: block; width: 100%; height: 24px; margin-top: auto; border-radius: 6px; }
+
+      .sk-bar { position: relative; height: 44px; border-radius: 14px; overflow: hidden; }
+      .sk-bar.tall { height: 52px; }
+      .sk-bl { position: absolute; top: 0; bottom: 0; border: 0; border-right: 2px solid var(--sk-card); box-sizing: border-box; padding: 0 0 0 10px; text-align: left; font-size: 13px; font-weight: 650; color: var(--sk-ink); overflow: hidden; white-space: nowrap; cursor: pointer; background-color: var(--sk-card); }
+      .sk-bl:last-of-type { border-right: 0; }
+      .sk-nowl { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1px; background: var(--sk-ink); pointer-events: none; }
+      .sk-ax { position: relative; height: 14px; margin-top: 8px; font-size: 11px; color: var(--sk-dim); }
+      .sk-ax span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+      .sk-ax span:first-child { transform: none; }
+      .sk-ax span:last-child { transform: translateX(-100%); }
+
+      /* sheets: from the bottom on a phone, a dialog in the middle on a desk */
+      .sk-scrim { position: fixed; inset: 0; z-index: 60; background: var(--sk-scrim); }
+      .sk-scrim.in { animation: skFade .2s ease both; }
+      .sk-sheet { position: fixed; z-index: 61; left: 0; right: 0; bottom: 0; max-height: 90vh; max-height: 90dvh; overflow: auto; overscroll-behavior: contain; box-sizing: border-box;
+        background: var(--sk-card); color: var(--sk-ink); border-radius: 28px 28px 0 0; padding: 10px 18px calc(28px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 14px; }
+      .sk-sheet > * { flex: none; }
+      .sk-sheet.in { animation: skUp .28s cubic-bezier(.2,.8,.2,1) both; }
+      .sk-grab { width: 40px; height: 4px; border-radius: 4px; background: var(--sk-line); margin: 0 auto; }
+      @keyframes skFade { from { opacity: 0; } }
+      @keyframes skUp { from { transform: translateY(40px); opacity: 0; } }
+      .sk-pin { position: sticky; top: -10px; background: var(--sk-card); z-index: 1; padding: 10px 0 6px; margin: -10px 0 0; }
+      .sk-pin .chart, .sk-pin #nwChart { width: 100%; height: auto; margin-top: 10px; }
+      .sk-list { display: block; }
+      .sk-li { display: flex; align-items: center; gap: 14px; width: 100%; min-height: 60px; border: 0; background: none; color: var(--sk-ink); text-align: left; font-size: 15px; font-weight: 600; padding: 0; cursor: pointer; border-radius: 0; box-sizing: border-box; }
+      .sk-li + .sk-li { border-top: 1px solid var(--sk-line); }
+      .nw-rrow.sk-li { min-height: 52px; margin: 0; }
+      .nw-rrow.sk-li .sw { width: 18px; height: 4px; border-radius: 4px; background: var(--c); flex: none; }
+      .nw-rrow.sk-li .sw.off { background: var(--sk-line); }
+      .nw-rrow.sk-li .nm { font-size: 15px; font-weight: 600; }
+      .nw-rrow.sk-li .rv { font-size: 17px; font-weight: 650; min-width: 52px; text-align: right; }
+      .nw-rrow.sk-li .rv.off { color: var(--sk-dim); font-size: 13px; }
+      .nw-rrow.sk-li.on { background: var(--sk-well); box-shadow: 0 0 0 8px var(--sk-well); border-radius: 6px; border-top-color: transparent; }
+
+      @media (min-width: 720px) {
+        .panel { padding: 28px 24px 40px; }
+        .sk-rooms { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+        .sk-sheet { left: 50%; right: auto; bottom: auto; top: 50%; transform: translate(-50%, -50%); width: 560px; border-radius: 28px; padding: 18px 24px 24px; }
+        .sk-sheet.in { animation-name: skFade; }
+        .sk-grab { display: none; }
+        .sk-pin { top: -18px; }
+      }
+      @media (min-width: 1000px) {
+        .sk-now { grid-template-columns: 400px minmax(0, 1fr); gap: 16px 20px; align-items: start; }
+        .sk-side { gap: 16px; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .sk-pm, .sk-rd, .sk-room, .sk-seg button, .sk-plan, .sk-go { transition: none; }
+        .sk-scrim.in, .sk-sheet.in { animation: none; }
+      }
+
+      .sk-goal b button.on { border-bottom: 0; text-decoration: underline; text-decoration-thickness: 3px; text-underline-offset: 7px; }
+      .sk-goal b button { border-bottom: 0; }
+      .nw-rrow.sk-li.on + .sk-li { border-top-color: transparent; }
+      .sk-goal.big b { font-size: 64px; padding-left: .25em; }
+      .sk-step { justify-content: space-between; }
+      .sk-sched { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+      .sk-plans { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .sk-plan { border: 0; border-radius: 20px; background: var(--sk-card); color: var(--sk-ink); box-shadow: var(--sk-shadow); padding: 14px; min-height: 64px; text-align: left; font-size: 13px; font-weight: 650; cursor: pointer; display: flex; flex-direction: column; justify-content: space-between; min-width: 0; }
+      .sk-plan.on { background: var(--sk-ink); color: var(--sk-on); }
+      .sk-pt { display: flex; align-items: center; gap: 6px; width: 100%; }
+      .sk-pt b { flex: 1; font-weight: 650; overflow-wrap: anywhere; }
+      .sk-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--sk-al); flex: none; }
+      .sk-plan.on .sk-dot { background: #FFB547; }
+      :host([dark]) .sk-plan.on .sk-dot { background: #8a4f00; }
+      .sk-plan .sk-dot.run { background: #1e8a4c; }
+      .sk-plan.on .sk-dot.run { background: #5fd08c; }
+      :host([dark]) .sk-plan .sk-dot.run { background: #5fd08c; }
+      :host([dark]) .sk-plan.on .sk-dot.run { background: #1e8a4c; }
+      .sk-mini { position: relative; display: block; width: 100%; height: 8px; border-radius: 4px; overflow: hidden; margin-top: 10px; }
+      .sk-mini i { position: absolute; top: 0; bottom: 0; }
+      .sk-go { width: 100%; min-height: 52px; border: 0; border-radius: 999px; background: var(--sk-ink); color: var(--sk-on); font-size: 15px; font-weight: 650; cursor: pointer; }
+      .sk-go:disabled { opacity: .35; cursor: default; }
+      .sk-week-card { padding: 16px 14px; }
+      .sk-tools { gap: 8px; margin-bottom: 14px; }
+      .sk-view { width: 148px; flex: none; }
+      .sk-week { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 8px; align-items: center; margin-bottom: 14px; }
+      .sk-week .sk-ax { margin: 0; }
+      .sk-dl { font-size: 12px; color: var(--sk-dim); }
+      .sk-dl.on { color: var(--sk-ink); font-weight: 700; }
+      .sk-week .sk-bl { box-shadow: none; border-radius: 0; min-width: 0; }
+      .sk-note { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.4; color: var(--sk-dim); font-weight: 550; }
+      .sk-week-card > .sk-note { margin-top: 14px; }
+      .sk-note.warn { color: var(--sk-al); }
+      .sk-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+      .sk-days button { height: 44px; border: 0; border-radius: 14px; background: var(--sk-well); color: var(--sk-dim); font-size: 13px; font-weight: 650; cursor: pointer; }
+      .sk-days button.on { background: var(--sk-ink); color: var(--sk-on); }
+      .sk-tm { flex: 1; min-width: 0; height: 56px; box-sizing: border-box; border: 0; border-radius: 17px; background: var(--sk-well); color: var(--sk-ink); font: 650 16px/1 inherit; font-family: inherit; font-size: 16px; font-weight: 650; padding: 0 14px; text-align: center; color-scheme: light; }
+      :host([dark]) .sk-tm { color-scheme: dark; }
+      .sk-tg { appearance: none; -webkit-appearance: none; flex: none; position: relative; width: 52px; height: 32px; margin: 0; padding: 0; border: 0; border-radius: 999px; background: var(--sk-track); cursor: pointer; }
+      .sk-tg::before { content: ""; position: absolute; top: 3px; left: 3px; width: 26px; height: 26px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .16s ease; }
+      .sk-tg:checked, .sk-tg[aria-checked="true"] { background: var(--sk-ink); }
+      .sk-tg:checked::before, .sk-tg[aria-checked="true"]::before { transform: translateX(20px); background: var(--sk-on); }
+      .sk-rd.arm { width: auto; border-radius: 999px; padding: 0 16px; background: var(--sk-heatt); color: var(--sk-on); font-size: 13px; font-weight: 650; }
+      .sk-li:disabled { opacity: .4; cursor: default; }
+      .sk-sheet .sx-basemode { margin: 0; }
+      @media (min-width: 1000px) {
+        .sk-sched { grid-template-columns: 300px minmax(0, 1fr); gap: 16px 20px; align-items: start; }
+        .sk-sched .sk-plans { grid-template-columns: minmax(0, 1fr); }
+        .sk-week { gap: 10px; }
+      }
+
+
+      .sk-hist { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+      .hs-pick .sk-seg { background: var(--sk-card); box-shadow: var(--sk-shadow); }
+      .sk-n3 small, .hs-four small { font-size: 17px; font-weight: 600; letter-spacing: 0; color: var(--sk-dim); margin-left: 4px; }
+      .f-heat { fill: var(--sk-heat); } .f-cool { fill: var(--sk-cool); }
+      .f-heatbg { background: var(--sk-heat); } .f-coolbg { background: var(--sk-cool); }
+      .sk-card .hs-svg { margin-top: 12px; }
+      .hs-goal { fill: none; stroke: var(--sk-dim); stroke-width: 2px; stroke-dasharray: 3 5; }
+      .hs-gdot { box-shadow: 0 0 0 3px var(--sk-card); }
+      .hs-tip { background: var(--sk-ink); color: var(--sk-on); border-radius: 14px; font-size: 13px; }
+      .hs-duo, .hs-pair, .hs-four { display: grid; gap: 14px; min-width: 0; }
+      .hs-duo { grid-template-columns: minmax(0, 1fr); }
+      .hs-pair, .hs-four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .sk-half { display: flex; flex-direction: column; border: 0; text-align: left; color: var(--sk-ink); font-size: 15px; font-weight: 600; }
+      button.sk-half:not(:disabled) { cursor: pointer; }
+      .sk-half .sk-n2 { margin: 4px 0 8px; }
+      .sk-half .sk-n3 { margin: 6px 0; }
+      .sk-half .heat { color: var(--sk-heatt); } .sk-half .cool { color: var(--sk-coolt); }
+      .sk-half .sk-spk { height: 40px; }
+      .hs-none { min-height: 40px; display: flex; align-items: center; margin-top: auto; }
+      .hs-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; align-items: end; text-align: center; font-size: 12px; margin-top: 16px; min-height: 146px; }
+      .hs-col { display: flex; flex-direction: column; justify-content: flex-end; }
+      .hs-col i { display: block; border-radius: 9px; }
+      .hs-col i + i { margin-top: 2px; }
+      .hs-col i.heat { background: var(--sk-heat); } .hs-col i.cool { background: var(--sk-cool); }
+      .hs-col i.off { height: 3px; background: var(--sk-track); } .hs-col i.hatch { height: 40px; }
+      .hs-col.on i { opacity: .5; }
+      .hs-col b { font-weight: 600; color: var(--sk-dim); margin-top: 8px; }
+      .hs-col.on b { font-weight: 700; color: var(--sk-ink); }
+      .hs-col span { color: var(--sk-rain); margin-top: 3px; }
+      .hs-y { display: flex; flex-direction: column; gap: 8px; }
+      .hs-out { fill: var(--sk-rain); stroke: var(--sk-card); stroke-width: 3px; }
+      .hs-range { stroke: var(--sk-track); }
+      .hs-c-today { box-shadow: 0 0 0 1.5px var(--sk-ink); }
+      @media (min-width: 1000px) {
+        .hs-pick { max-width: 320px; }
+        .hs-duo { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .hs-four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      }
+
+
+      .st-page { padding-bottom: 12px; }
+      .st-cols { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+      .sk-card.st-list { padding: 4px 18px; }
+      .sk-li ha-icon { flex: none; }
+      .sk-li .grow { font-weight: 600; }
+      .sk-lt { cursor: default; box-sizing: border-box; }
+      .sk-v { color: var(--sk-dim); font-weight: 500; white-space: nowrap; }
+      .sk-li > ha-icon:last-child { color: var(--sk-dim); }
+      .st-stop { min-height: 44px; border: 0; font: inherit; font-weight: 600; cursor: pointer; background: var(--sk-ink); color: var(--sk-on); border-radius: 999px; padding: 0 16px; font-size: 14px; }
+      .st-away { display: block; width: 100%; border: 0; color: var(--sk-ink); text-align: left; cursor: pointer; }
+      .st-away .h { color: var(--sk-heatt); } .st-away .c { color: var(--sk-coolt); }
+      .st-away em { font-style: normal; font-weight: 500; color: var(--sk-dim); }
+      .st-tr { display: block; position: relative; height: 18px; border-radius: 9px; background: var(--sk-track); margin-top: 18px; }
+      .st-tr i { position: absolute; top: 0; bottom: 0; border-radius: 9px; }
+      .st-tr i.h { left: 0; background: var(--sk-heat); } .st-tr i.c { right: 0; background: var(--sk-cool); }
+      .st-tr i.k { top: -4px; bottom: auto; width: 26px; height: 26px; margin-left: -13px; box-sizing: border-box; border-radius: 50%; background: var(--sk-card); border: 5px solid var(--sk-ink); }
+      .st-ends { margin-top: 10px; font-size: 12px; font-weight: 600; color: var(--sk-dim); }
+      .st-away .sk-note { margin-top: 12px; }
+      .st-body { display: flex; flex-direction: column; min-width: 0; }
+      .st-ft { display: block; margin-bottom: 14px; font-size: 17px; }
+
+      .set-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; min-height: 64px; padding: 8px 0; border: 0; }
+      .set-row + .set-row { border-top: 1px solid var(--sk-line); }
+      .set-row .set-text { flex: 1 1 120px; }
+      .set-row label { font-size: 15px; font-weight: 600; }
+      .set-row-stack { flex-direction: column; align-items: stretch; }
+      .set-row-stack .set-text { flex: none; }
+      .set-row:has(.set-range) .set-text { flex: 1 1 90px; }
+      .set-row:has(.set-range) { flex-wrap: nowrap; }
+      .set-control { justify-self: auto; justify-content: flex-end; flex-wrap: nowrap; margin-left: auto; }
+      .set-row[data-row="outdoor_temp_sensor"] .set-control { flex: 1 1 100%; flex-wrap: wrap; }
+      .settings-hint, .set-reading, .set-unit { font-size: 13px; color: var(--sk-dim); }
+      .set-num, .set-entity, .win-input, .settings-field input[type="number"], .settings-field input[type="text"], .form-row input[type="time"], .form-row input[type="number"], .form-row input[type="text"], .form-row input[type="date"], .form-row select {
+        box-sizing: border-box; min-height: 48px; padding: 0 14px; border: 0; border-radius: 14px; background: var(--sk-well); color: var(--sk-ink); font: inherit; font-size: 16px; }
+      .set-num { width: 92px; font-weight: 650; }
+      .set-entity, .win-input { flex: 1; width: 100%; min-width: 0; }
+      .form-row input, .form-row select { width: 100%; }
+      .set-num:focus-visible, .set-entity:focus-visible, .win-input:focus-visible, .settings-field input:focus-visible, .form-row input:focus-visible, .export-textarea:focus-visible { outline: 2px solid var(--sk-ink); outline-offset: 2px; }
+      .set-row-dirty .set-num, .set-row-dirty .set-entity { background: var(--sk-albg); color: var(--sk-al); }
+      .set-row-dirty label::after { color: var(--sk-al); }
+      .set-range { width: 130px; min-width: 60px; height: 44px; accent-color: var(--sk-ink); }
+      .set-out { min-width: 66px; font-size: 16px; }
+      .set-warn { margin: 4px 0 12px; border: 0; border-radius: 14px; background: var(--sk-albg); color: var(--sk-al); }
+      .toggle-switch { width: 52px; height: 32px; margin: 0; }
+      .toggle-slider { border-radius: 999px; background: var(--sk-track); }
+      .toggle-slider::before { width: 26px; height: 26px; left: 3px; top: 3px; bottom: auto; background: #fff; }
+      .toggle-switch input:checked + .toggle-slider { background: var(--sk-ink); }
+      .toggle-switch input:checked + .toggle-slider::before { transform: translateX(20px); background: var(--sk-on); }
+      .toggle-switch input:focus-visible + .toggle-slider { outline: 2px solid var(--sk-ink); outline-offset: 2px; }
+
+      .win-sensor-list, .zone-list { gap: 0; }
+      .win-sensor-row { flex-wrap: nowrap !important; }
+      .win-sensor-row, .zone-row, .zone-row.zone-active { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; min-height: 60px; padding: 6px 0; border: 0; border-radius: 0; background: none; }
+      .win-sensor-row + .win-sensor-row, .zone-row + .zone-row { border-top: 1px solid var(--sk-line); }
+      .win-sensor-row ha-icon { --mdc-icon-size: 20px; }
+      .win-sensor-id { flex: 1 1 130px; min-width: 0; font-family: inherit; font-size: 13px; color: var(--sk-dim); overflow-wrap: anywhere; word-break: normal; }
+      .win-sensor-id b { font-size: 15px; color: var(--sk-ink); }
+      .win-remove-btn { width: 44px; height: 44px; flex: none; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; background: var(--sk-well); color: var(--sk-ink); }
+      .win-remove-btn:disabled { opacity: .35; }
+      .win-add-row { gap: 10px; margin-top: 8px; }
+      .rm-add { display: grid; gap: 10px; margin-top: 14px; }
+      .zone-info { flex: 1 1 120px; } .zone-name { font-size: 15px; font-weight: 600; } .zone-meta { font-size: 13px; color: var(--sk-dim); }
+      .zone-active-icon { color: var(--sk-ink); }
+      .zone-actions { gap: 8px; }
+      .settings-card { border: 0; background: none; box-shadow: none; border-radius: 0; margin: 0; padding: 0; }
+      .settings-card-body { padding: 0; }
+      .settings-card-footer { border: 0; background: none; padding: 16px 0 0; display: flex; gap: 10px; }
+      .settings-card-footer .btn { flex: 1; }
+      .settings-field label, .form-row label { font-size: 13px; font-weight: 600; color: var(--sk-dim); margin-bottom: 6px; }
+
+      .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 0 20px; border: 0; border-radius: 999px; font-size: 15px; font-weight: 600; background: var(--sk-well); color: var(--sk-ink); }
+      .btn:hover, .btn-outline:hover, .btn-icon:hover:not(:disabled) { filter: none; background: var(--sk-well); color: var(--sk-ink); }
+      .btn-sm { padding: 0 16px; font-size: 14px; }
+      .btn-icon { width: 44px; padding: 0; }
+      .btn-primary, .btn-save, .btn-primary:hover, .btn-save:hover { background: var(--sk-ink); color: var(--sk-on); }
+      .btn-danger-fill, .btn-danger-fill:hover { background: #b3261e; color: #fff; }
+      .modal-overlay { background: var(--sk-scrim); }
+      .modal { box-sizing: border-box; width: min(440px, calc(100vw - 28px)); min-width: 0; max-width: none; max-height: calc(100dvh - 40px); overflow: auto; padding: 22px; border: 0; border-radius: 28px; background: var(--sk-card); color: var(--sk-ink); }
+      .modal-wide { width: min(600px, calc(100vw - 28px)); }
+      .modal h3 { font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
+      .form-actions { gap: 10px; } .form-actions .btn { flex: 1; }
+      .export-textarea { box-sizing: border-box; width: 100%; border: 0; border-radius: 14px; background: var(--sk-well); color: var(--sk-ink); font-size: 16px; }
+      .conflict-warning { border: 0; border-radius: 14px; background: var(--sk-albg); color: var(--sk-al); }
+
+      .save-bar { gap: 8px; margin-top: 14px; padding: 8px 8px 8px 18px; border: 0; border-radius: 28px; background: var(--sk-ink); color: var(--sk-on); font-size: 13px; font-weight: 600; box-shadow: var(--sk-shadow); }
+      .save-bar #saveBarText { flex: 1 1 110px; }
+      .save-bar-sp { display: none; }
+      .save-bar .btn { padding: 0 16px; }
+      .save-bar .btn-outline { background: none; color: var(--sk-on); }
+      .save-bar .btn-primary { background: var(--sk-on); color: var(--sk-ink); }
+      .sk-sheet .save-bar { position: static; }
+      .toast { border-radius: 999px; padding: 12px 20px; font-size: 14px; font-weight: 600; }
+      .toast-success { background: var(--sk-ink); color: var(--sk-on); }
+      .toast-error { background: #b3261e; color: #fff; border-radius: 20px; }
+      @media (min-width: 1000px) { .st-cols { display: block; columns: 2; column-gap: 14px; } .st-cols > * { break-inside: avoid; margin-bottom: 14px; } }
     `;
   }
 }
