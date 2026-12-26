@@ -41,9 +41,88 @@ from .const import (
     DEFAULT_TEMP_UNIT,
     DOMAIN,
     SEASONAL_RECOMMEND_HOURS,
+    SEASONAL_RECOMMEND_HOURS_MAX,
+    SEASONAL_RECOMMEND_HOURS_MIN,
 )
+from .coordinator import GTTCCoordinator
+from .models import Zone
 
 _LOGGER = logging.getLogger(__name__)
+
+OCCUPANCY_CLASSES = ["occupancy", "motion", "presence"]
+HOURS_SELECTOR = {
+    "min": SEASONAL_RECOMMEND_HOURS_MIN,
+    "max": SEASONAL_RECOMMEND_HOURS_MAX,
+    "step": 1,
+    "unit_of_measurement": "h",
+}
+
+
+def _suggest(value: Any) -> dict[str, Any]:
+    """Prefill an optional field so it can still be cleared.
+
+    A `default` is put back whenever the field comes in empty, which makes
+    clearing it impossible.
+    """
+    return {"suggested_value": value} if value not in (None, "", []) else {}
+
+
+def _range_errors(values: dict[str, Any], low: float, high: float) -> dict[str, str]:
+    """Which of the setback and comfort temperatures fall outside the range."""
+    return {
+        key: "away_temp_out_of_range"
+        for key in (CONF_AWAY_TEMP, CONF_COOLING_COMFORT, CONF_COOLING_AWAY_TEMP)
+        if values.get(key) is not None and not low <= float(values[key]) <= high
+    }
+
+
+def _zone_schema(zone: Zone | None = None) -> vol.Schema:
+    """The zone form: blank to add one, filled in to edit one."""
+    fields: dict[Any, Any] = {
+        vol.Required("zone_name", description=_suggest(zone and zone.name)): str,
+        vol.Optional("floor_id", description=_suggest(zone and zone.floor_id)): str,
+        vol.Optional(
+            "temp_sensors", description=_suggest(zone and zone.sensor_entities)
+        ): selector.EntitySelector(
+            selector.EntitySelectorConfig(
+                domain=SENSOR_DOMAIN, device_class="temperature", multiple=True
+            )
+        ),
+        vol.Optional(
+            "occupancy_sensors",
+            description=_suggest(zone and zone.occupancy_sensor_entities),
+        ): selector.EntitySelector(
+            selector.EntitySelectorConfig(
+                domain=BINARY_SENSOR_DOMAIN,
+                device_class=OCCUPANCY_CLASSES,
+                multiple=True,
+            )
+        ),
+        vol.Optional(
+            "zone_away_temp", description=_suggest(zone and zone.away_temp)
+        ): vol.Coerce(float),
+        vol.Optional(
+            "zone_occupancy_override",
+            default=zone.occupancy_override if zone else True,
+        ): bool,
+    }
+    if zone is None:
+        fields[vol.Optional("add_another", default=False)] = bool
+    return vol.Schema(fields)
+
+
+def _zone_from_input(user_input: dict[str, Any], old: Zone | None = None) -> Zone:
+    """The zone a submitted form describes. The form has no area field."""
+    return Zone(
+        id=old.id if old else str(uuid.uuid4())[:8],
+        name=user_input["zone_name"].strip(),
+        sensor_entities=user_input.get("temp_sensors", []),
+        occupancy_sensor_entities=user_input.get("occupancy_sensors", []),
+        area_id=old.area_id if old else None,
+        floor_id=user_input.get("floor_id"),
+        away_temp=user_input.get("zone_away_temp"),
+        occupancy_override=user_input.get("zone_occupancy_override", True),
+    )
 
 
 class GTTCConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -99,6 +178,8 @@ class GTTCConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
         )
 
+        if errors:  # keep what was typed
+            schema = self.add_suggested_values_to_schema(schema, user_input)
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
 
     async def async_step_zones(
@@ -162,11 +243,7 @@ class GTTCConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         dc = state.attributes.get("device_class", "")
                         if entity.domain == "sensor" and dc == "temperature":
                             temp_sensors.append(entity.entity_id)
-                        elif entity.domain == "binary_sensor" and dc in (
-                            "occupancy",
-                            "motion",
-                            "presence",
-                        ):
+                        elif entity.domain == "binary_sensor" and dc in OCCUPANCY_CLASSES:
                             occ_sensors.append(entity.entity_id)
 
                     floor_id = getattr(area, "floor_id", None)
@@ -226,54 +303,17 @@ class GTTCConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not zone_name:
                 errors["zone_name"] = "name_required"
             else:
-                zone_id = str(uuid.uuid4())[:8]
-                self._zones.append(
-                    {
-                        "id": zone_id,
-                        "name": zone_name,
-                        "sensor_entities": user_input.get("temp_sensors", []),
-                        "occupancy_sensor_entities": user_input.get(
-                            "occupancy_sensors", []
-                        ),
-                        "area_id": None,
-                        "floor_id": user_input.get("floor_id"),
-                        "away_temp": user_input.get("zone_away_temp"),
-                        "occupancy_override": user_input.get(
-                            "zone_occupancy_override", True
-                        ),
-                    }
-                )
+                self._zones.append(_zone_from_input(user_input).to_dict())
 
                 if user_input.get("add_another", False):
                     return await self.async_step_add_zone()
                 return await self.async_step_features()
 
-        schema = vol.Schema(
-            {
-                vol.Required("zone_name"): str,
-                vol.Optional("floor_id"): str,
-                vol.Optional("temp_sensors"): selector.EntitySelector(
-                    selector.EntitySelectorConfig(
-                        domain=SENSOR_DOMAIN,
-                        device_class="temperature",
-                        multiple=True,
-                    )
-                ),
-                vol.Optional("occupancy_sensors"): selector.EntitySelector(
-                    selector.EntitySelectorConfig(
-                        domain=BINARY_SENSOR_DOMAIN,
-                        device_class="occupancy",
-                        multiple=True,
-                    )
-                ),
-                vol.Optional("zone_away_temp"): vol.Coerce(float),
-                vol.Optional("zone_occupancy_override", default=True): bool,
-                vol.Optional("add_another", default=False): bool,
-            }
-        )
-
         return self.async_show_form(
-            step_id="add_zone", data_schema=schema, errors=errors
+            step_id="add_zone",
+            data_schema=self.add_suggested_values_to_schema(_zone_schema(), user_input)
+            if errors else _zone_schema(),
+            errors=errors,
         )
 
     async def async_step_features(
@@ -283,13 +323,12 @@ class GTTCConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
 
         if user_input is not None:
-            # Validate away temp is within configured range
-            away_temp = float(user_input.get(CONF_AWAY_TEMP, DEFAULT_AWAY_TEMP))
-            temp_min = float(self._data.get(CONF_TEMP_MIN, DEFAULT_TEMP_MIN))
-            temp_max = float(self._data.get(CONF_TEMP_MAX, DEFAULT_TEMP_MAX))
-            if not temp_min <= away_temp <= temp_max:
-                errors[CONF_AWAY_TEMP] = "away_temp_out_of_range"
-            else:
+            errors = _range_errors(
+                user_input,
+                float(self._data.get(CONF_TEMP_MIN, DEFAULT_TEMP_MIN)),
+                float(self._data.get(CONF_TEMP_MAX, DEFAULT_TEMP_MAX)),
+            )
+            if not errors:
                 self._data.update(user_input)
                 self._data[CONF_ZONES] = self._zones
                 return self.async_create_entry(
@@ -330,19 +369,15 @@ class GTTCConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_SEASONAL_RECOMMEND_HOURS, default=SEASONAL_RECOMMEND_HOURS
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(
-                        min=4,
-                        max=72,
-                        step=1,
-                        mode=selector.NumberSelectorMode.SLIDER,
-                        unit_of_measurement="h",
+                        **HOURS_SELECTOR, mode=selector.NumberSelectorMode.SLIDER
                     )
                 ),
             }
         )
 
-        return self.async_show_form(
-            step_id="features", data_schema=schema, errors=errors
-        )
+        if errors:  # keep what was typed
+            schema = self.add_suggested_values_to_schema(schema, user_input)
+        return self.async_show_form(step_id="features", data_schema=schema, errors=errors)
 
     @staticmethod
     @callback
@@ -359,10 +394,19 @@ class GTTCOptionsFlow(config_entries.OptionsFlow):
         self._config_entry = config_entry
         self._selected_zone_id: str | None = None
 
+    @property
+    def _coordinator(self) -> GTTCCoordinator | None:
+        """The running GTTC. It holds the settings and zones in force: written
+        to the config entry alone, a change is undone by the next start."""
+        return self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         """Main options menu."""
+        if self._coordinator is None:
+            return self.async_abort(reason="not_running")
+
         if user_input is not None:
             action = user_input.get("action", "settings")
             if action == "settings":
@@ -399,38 +443,28 @@ class GTTCOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         """General settings."""
-        errors = {}
+        coordinator = self._coordinator
+        if coordinator is None:
+            return self.async_abort(reason="not_running")
+        errors: dict[str, str] = {}
 
         if user_input is not None:
-            # Validate away temp
-            data = self._config_entry.data
-            temp_min = float(data.get(CONF_TEMP_MIN, DEFAULT_TEMP_MIN))
-            temp_max = float(data.get(CONF_TEMP_MAX, DEFAULT_TEMP_MAX))
-            away_temp = float(
-                user_input.get(CONF_AWAY_TEMP, DEFAULT_AWAY_TEMP)
-            )
-            if not temp_min <= away_temp <= temp_max:
-                errors[CONF_AWAY_TEMP] = "away_temp_out_of_range"
-            else:
-                new_data = {**self._config_entry.data, **user_input}
-                self.hass.config_entries.async_update_entry(
-                    self._config_entry, data=new_data
+            errors = _range_errors(user_input, coordinator.temp_min, coordinator.temp_max)
+            if not errors:
+                # A cleared sensor is simply missing from the form
+                await coordinator.async_save_config(
+                    {CONF_OUTDOOR_TEMP_SENSOR: "", **user_input}
                 )
                 return self.async_create_entry(title="", data={})
 
-        data = self._config_entry.data
         schema = vol.Schema(
             {
                 vol.Required(
-                    CONF_AWAY_TEMP,
-                    default=data.get(CONF_AWAY_TEMP, DEFAULT_AWAY_TEMP),
+                    CONF_AWAY_TEMP, default=coordinator.away_temp
                 ): vol.Coerce(float),
                 vol.Required(
                     CONF_MANUAL_OVERRIDE_MINUTES,
-                    default=data.get(
-                        CONF_MANUAL_OVERRIDE_MINUTES,
-                        DEFAULT_MANUAL_OVERRIDE_MINUTES,
-                    ),
+                    default=coordinator.manual_override_minutes,
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(
                         min=15, max=480, step=15, unit_of_measurement="min"
@@ -438,34 +472,28 @@ class GTTCOptionsFlow(config_entries.OptionsFlow):
                 ),
                 vol.Optional(
                     CONF_OUTDOOR_TEMP_SENSOR,
-                    default=data.get(CONF_OUTDOOR_TEMP_SENSOR) or vol.UNDEFINED,
+                    description=_suggest(coordinator.outdoor_temp_sensor),
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(
-                        domain=SENSOR_DOMAIN,
-                        device_class="temperature",
+                        domain=SENSOR_DOMAIN, device_class="temperature"
                     )
                 ),
-                vol.Optional(
-                    CONF_COOLING_COMFORT,
-                    default=data.get(CONF_COOLING_COMFORT, DEFAULT_COOLING_COMFORT),
+                vol.Required(
+                    CONF_COOLING_COMFORT, default=coordinator.cooling_comfort
                 ): vol.Coerce(float),
-                vol.Optional(
-                    CONF_COOLING_AWAY_TEMP,
-                    default=data.get(CONF_COOLING_AWAY_TEMP, DEFAULT_COOLING_AWAY),
+                vol.Required(
+                    CONF_COOLING_AWAY_TEMP, default=coordinator.cooling_away_temp
                 ): vol.Coerce(float),
-                vol.Optional(
+                vol.Required(
                     CONF_SEASONAL_RECOMMEND_HOURS,
-                    default=data.get(CONF_SEASONAL_RECOMMEND_HOURS, SEASONAL_RECOMMEND_HOURS),
+                    default=coordinator.seasonal_recommend_hours,
                 ): selector.NumberSelector(
-                    selector.NumberSelectorConfig(
-                        min=4,
-                        max=72,
-                        step=1,
-                        unit_of_measurement="h",
-                    )
+                    selector.NumberSelectorConfig(**HOURS_SELECTOR)
                 ),
             }
         )
+        if errors:  # keep what was typed
+            schema = self.add_suggested_values_to_schema(schema, user_input)
 
         return self.async_show_form(
             step_id="settings", data_schema=schema, errors=errors
@@ -484,8 +512,10 @@ class GTTCOptionsFlow(config_entries.OptionsFlow):
             elif action == "delete":
                 return await self.async_step_delete_zone()
 
-        zones = self._config_entry.data.get(CONF_ZONES, [])
-        zone_summary = ", ".join(z.get("name", "?") for z in zones) if zones else "None"
+        if self._coordinator is None:
+            return self.async_abort(reason="not_running")
+        zones = self._coordinator.zone_manager.zones
+        zone_summary = ", ".join(z.name for z in zones.values()) or "None"
 
         options = [
             selector.SelectOptionDict(value="add", label="Add a new zone"),
@@ -519,64 +549,20 @@ class GTTCOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         """Add a new zone via options flow."""
+        coordinator = self._coordinator
+        if coordinator is None:
+            return self.async_abort(reason="not_running")
         errors = {}
+        schema = _zone_schema()
 
         if user_input is not None:
-            zone_name = user_input.get("zone_name", "").strip()
-            if not zone_name:
-                errors["zone_name"] = "name_required"
+            if user_input.get("zone_name", "").strip():
+                await coordinator.async_save_zone(_zone_from_input(user_input))
+                if not user_input.get("add_another", False):
+                    return self.async_create_entry(title="", data={})
             else:
-                zone_id = str(uuid.uuid4())[:8]
-                zones = list(self._config_entry.data.get(CONF_ZONES, []))
-                zones.append(
-                    {
-                        "id": zone_id,
-                        "name": zone_name,
-                        "sensor_entities": user_input.get("temp_sensors", []),
-                        "occupancy_sensor_entities": user_input.get(
-                            "occupancy_sensors", []
-                        ),
-                        "area_id": None,
-                        "floor_id": user_input.get("floor_id"),
-                        "away_temp": user_input.get("zone_away_temp"),
-                        "occupancy_override": user_input.get(
-                            "zone_occupancy_override", True
-                        ),
-                    }
-                )
-
-                new_data = {**self._config_entry.data, CONF_ZONES: zones}
-                self.hass.config_entries.async_update_entry(
-                    self._config_entry, data=new_data
-                )
-
-                if user_input.get("add_another", False):
-                    return await self.async_step_add_zone()
-                return self.async_create_entry(title="", data={})
-
-        schema = vol.Schema(
-            {
-                vol.Required("zone_name"): str,
-                vol.Optional("floor_id"): str,
-                vol.Optional("temp_sensors"): selector.EntitySelector(
-                    selector.EntitySelectorConfig(
-                        domain=SENSOR_DOMAIN,
-                        device_class="temperature",
-                        multiple=True,
-                    )
-                ),
-                vol.Optional("occupancy_sensors"): selector.EntitySelector(
-                    selector.EntitySelectorConfig(
-                        domain=BINARY_SENSOR_DOMAIN,
-                        device_class="occupancy",
-                        multiple=True,
-                    )
-                ),
-                vol.Optional("zone_away_temp"): vol.Coerce(float),
-                vol.Optional("zone_occupancy_override", default=True): bool,
-                vol.Optional("add_another", default=False): bool,
-            }
-        )
+                errors["zone_name"] = "name_required"
+                schema = self.add_suggested_values_to_schema(schema, user_input)
 
         return self.async_show_form(
             step_id="add_zone", data_schema=schema, errors=errors
@@ -586,8 +572,8 @@ class GTTCOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         """Select which zone to edit."""
-        zones = self._config_entry.data.get(CONF_ZONES, [])
-        if not zones:
+        coordinator = self._coordinator
+        if coordinator is None or not coordinator.zone_manager.zones:
             return await self.async_step_manage_zones()
 
         if user_input is not None:
@@ -596,10 +582,9 @@ class GTTCOptionsFlow(config_entries.OptionsFlow):
 
         zone_options = [
             selector.SelectOptionDict(
-                value=z["id"],
-                label=f"{z.get('name', 'Unknown')} ({len(z.get('sensor_entities', []))} sensors)",
+                value=z.id, label=f"{z.name} ({len(z.sensor_entities)} sensors)"
             )
-            for z in zones
+            for z in coordinator.zone_manager.zones.values()
         ]
 
         schema = vol.Schema(
@@ -619,104 +604,43 @@ class GTTCOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         """Edit an existing zone: rename, reassign sensors, change settings."""
-        errors = {}
-        zones = list(self._config_entry.data.get(CONF_ZONES, []))
-        zone = next((z for z in zones if z["id"] == self._selected_zone_id), None)
+        coordinator = self._coordinator
+        zone = coordinator and coordinator.zone_manager.get_zone(self._selected_zone_id)
         if not zone:
             return await self.async_step_manage_zones()
+        errors = {}
+        schema = _zone_schema(zone)
 
         if user_input is not None:
-            zone_name = user_input.get("zone_name", "").strip()
-            if not zone_name:
-                errors["zone_name"] = "name_required"
-            else:
-                # Update the zone in place
-                zone["name"] = zone_name
-                zone["sensor_entities"] = user_input.get(
-                    "temp_sensors", zone.get("sensor_entities", [])
-                )
-                zone["occupancy_sensor_entities"] = user_input.get(
-                    "occupancy_sensors", zone.get("occupancy_sensor_entities", [])
-                )
-                zone["floor_id"] = user_input.get("floor_id", zone.get("floor_id"))
-                zone["away_temp"] = user_input.get("zone_away_temp")
-                zone["occupancy_override"] = user_input.get(
-                    "zone_occupancy_override", True
-                )
-
-                new_data = {**self._config_entry.data, CONF_ZONES: zones}
-                self.hass.config_entries.async_update_entry(
-                    self._config_entry, data=new_data
-                )
+            if user_input.get("zone_name", "").strip():
+                await coordinator.async_save_zone(_zone_from_input(user_input, zone))
                 return self.async_create_entry(title="", data={})
-
-        schema = vol.Schema(
-            {
-                vol.Required(
-                    "zone_name", default=zone.get("name", "")
-                ): str,
-                vol.Optional(
-                    "floor_id", default=zone.get("floor_id") or vol.UNDEFINED
-                ): str,
-                vol.Optional(
-                    "temp_sensors",
-                    default=zone.get("sensor_entities", []),
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(
-                        domain=SENSOR_DOMAIN,
-                        device_class="temperature",
-                        multiple=True,
-                    )
-                ),
-                vol.Optional(
-                    "occupancy_sensors",
-                    default=zone.get("occupancy_sensor_entities", []),
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(
-                        domain=BINARY_SENSOR_DOMAIN,
-                        device_class="occupancy",
-                        multiple=True,
-                    )
-                ),
-                vol.Optional(
-                    "zone_away_temp",
-                    default=zone.get("away_temp") or vol.UNDEFINED,
-                ): vol.Coerce(float),
-                vol.Optional(
-                    "zone_occupancy_override",
-                    default=zone.get("occupancy_override", True),
-                ): bool,
-            }
-        )
+            errors["zone_name"] = "name_required"
+            schema = self.add_suggested_values_to_schema(schema, user_input)
 
         return self.async_show_form(
             step_id="edit_zone",
             data_schema=schema,
             errors=errors,
-            description_placeholders={"zone_name": zone.get("name", "")},
+            description_placeholders={"zone_name": zone.name},
         )
 
     async def async_step_delete_zone(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         """Delete a zone."""
-        zones = list(self._config_entry.data.get(CONF_ZONES, []))
-        if not zones:
+        coordinator = self._coordinator
+        if coordinator is None or not coordinator.zone_manager.zones:
             return await self.async_step_manage_zones()
 
         if user_input is not None:
-            zone_id = user_input.get("zone_id")
-            if user_input.get("confirm_delete", False) and zone_id:
-                zones = [z for z in zones if z["id"] != zone_id]
-                new_data = {**self._config_entry.data, CONF_ZONES: zones}
-                self.hass.config_entries.async_update_entry(
-                    self._config_entry, data=new_data
-                )
+            if user_input.get("confirm_delete", False):
+                await coordinator.async_delete_zone(user_input["zone_id"])
             return self.async_create_entry(title="", data={})
 
         zone_options = [
-            selector.SelectOptionDict(value=z["id"], label=z.get("name", "Unknown"))
-            for z in zones
+            selector.SelectOptionDict(value=z.id, label=z.name)
+            for z in coordinator.zone_manager.zones.values()
         ]
 
         schema = vol.Schema(

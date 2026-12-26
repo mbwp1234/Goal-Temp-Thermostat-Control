@@ -16,7 +16,7 @@ set_zone_temperature:
         number:
           min: 40
           max: 100
-          step: 1
+          step: 0.5
     entry_id:
       name: Entry ID
       description: Config entry ID (optional, for multi-instance setups).
@@ -49,7 +49,8 @@ set_schedule:
       description: >
         List of schedule entries. Each entry supports:
         time_start (HH:MM), time_end (HH:MM), target_temp (heating setpoint),
-        cooling_temp (optional, cooling-season setpoint), zone_id (optional).
+        cooling_temp (optional, cooling-season setpoint), away_temp (optional,
+        heating goal when nobody is home), zone_id (optional).
       required: true
       selector:
         object:
@@ -66,10 +67,11 @@ set_preset:
   fields:
     preset:
       name: Preset
-      description: The preset to activate.
+      description: The preset to activate. Your own presets can be typed in by name.
       required: true
       selector:
         select:
+          custom_value: true
           options:
             - home
             - away
