@@ -11,10 +11,12 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
 from .api import _clock, _temp, async_register_api, clear_undo
 from .const import (
+    ALL_DAYS,
     CONF_ZONES,
     DOMAIN,
     PLATFORMS,
@@ -201,12 +203,10 @@ def _register_services(hass: HomeAssistant) -> None:
         temperature = call.data[ATTR_TEMPERATURE]
         coordinator = _get_coordinator(hass, call.data.get("entry_id"))
         if coordinator is None:
-            _LOGGER.error("No GTTC instance found")
-            return
+            raise ServiceValidationError("GTTC is not running")
         zone = coordinator.zone_manager.get_zone(zone_id)
         if zone is None:
-            _LOGGER.error("Zone '%s' not found", zone_id)
-            return
+            raise ServiceValidationError(f"Zone '{zone_id}' not found")
         await coordinator.async_set_active_zone(zone_id)
         await coordinator.async_set_temperature(temperature)
 
@@ -215,11 +215,9 @@ def _register_services(hass: HomeAssistant) -> None:
         entries = call.data["entries"]
         coordinator = _get_coordinator(hass, call.data.get("entry_id"))
         if coordinator is None:
-            _LOGGER.error("No GTTC instance found")
-            return
+            raise ServiceValidationError("GTTC is not running")
         if not entries:
-            _LOGGER.warning("Empty schedule entries for day '%s'", day)
-            return
+            raise ServiceValidationError(f"No schedule entries given for '{day}'")
         if day == "weekday":
             coordinator.scheduler.set_weekday_schedule(entries)
         elif day == "weekend":
@@ -232,11 +230,9 @@ def _register_services(hass: HomeAssistant) -> None:
         preset = call.data["preset"]
         coordinator = _get_coordinator(hass, call.data.get("entry_id"))
         if coordinator is None:
-            _LOGGER.error("No GTTC instance found")
-            return
+            raise ServiceValidationError("GTTC is not running")
         if not coordinator.scheduler.activate_preset(preset):
-            _LOGGER.error("Unknown preset '%s'", preset)
-            return
+            raise ServiceValidationError(f"Unknown preset '{preset}'")
         await coordinator.async_apply()
 
     hass.services.async_register(
@@ -258,7 +254,7 @@ def _register_services(hass: HomeAssistant) -> None:
         handle_set_schedule,
         schema=vol.Schema(
             {
-                vol.Required("day"): cv.string,
+                vol.Required("day"): vol.In(["weekday", "weekend", *ALL_DAYS]),
                 vol.Required("entries"): vol.All(
                     cv.ensure_list,
                     [
@@ -297,14 +293,13 @@ def _register_services(hass: HomeAssistant) -> None:
         sensor_type = call.data.get("sensor_type", "temperature")
         coordinator = _get_coordinator(hass, call.data.get("entry_id"))
         if coordinator is None:
-            _LOGGER.error("No GTTC instance found")
-            return
+            raise ServiceValidationError("GTTC is not running")
         if coordinator.zone_manager.assign_sensor_to_zone(
             zone_id, sensor_entity, sensor_type
         ):
             await coordinator.async_apply()
         else:
-            _LOGGER.error("Failed to assign sensor '%s' to zone '%s'", sensor_entity, zone_id)
+            raise ServiceValidationError(f"Zone '{zone_id}' not found")
 
     async def handle_remove_sensor(call: ServiceCall) -> None:
         zone_id = call.data["zone_id"]
@@ -312,14 +307,13 @@ def _register_services(hass: HomeAssistant) -> None:
         sensor_type = call.data.get("sensor_type", "temperature")
         coordinator = _get_coordinator(hass, call.data.get("entry_id"))
         if coordinator is None:
-            _LOGGER.error("No GTTC instance found")
-            return
+            raise ServiceValidationError("GTTC is not running")
         if coordinator.zone_manager.remove_sensor_from_zone(
             zone_id, sensor_entity, sensor_type
         ):
             await coordinator.async_apply()
         else:
-            _LOGGER.error("Sensor '%s' not found in zone '%s'", sensor_entity, zone_id)
+            raise ServiceValidationError(f"'{sensor_entity}' is not in zone '{zone_id}'")
 
     hass.services.async_register(
         DOMAIN,
@@ -356,16 +350,14 @@ def _register_services(hass: HomeAssistant) -> None:
     async def handle_cancel_override(call: ServiceCall) -> None:
         coordinator = _get_coordinator(hass, call.data.get("entry_id"))
         if coordinator is None:
-            _LOGGER.error("No GTTC instance found")
-            return
+            raise ServiceValidationError("GTTC is not running")
         await coordinator.async_cancel_override()
 
     async def handle_toggle_schedule(call: ServiceCall) -> None:
         enabled = call.data["enabled"]
         coordinator = _get_coordinator(hass, call.data.get("entry_id"))
         if coordinator is None:
-            _LOGGER.error("No GTTC instance found")
-            return
+            raise ServiceValidationError("GTTC is not running")
         await coordinator.async_set_schedule_enabled(enabled)
 
     hass.services.async_register(

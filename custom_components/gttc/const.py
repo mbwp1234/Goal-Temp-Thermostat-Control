@@ -141,6 +141,8 @@ SEASON_DEMAND_MARGIN = 1.0
 # SeasonSwitchRecommended binary sensor fires.  12 hours = "it's been warm
 # all day", not just a warm afternoon.
 SEASONAL_RECOMMEND_HOURS = 12.0
+SEASONAL_RECOMMEND_HOURS_MIN = 1
+SEASONAL_RECOMMEND_HOURS_MAX = 72
 
 # Outdoor temperature thresholds for heat pump optimization (°F).
 # Below OUTDOOR_COLD_THRESHOLD the heat pump is struggling, so setbacks
@@ -240,3 +242,10 @@ ATTR_OVERRIDE_SOURCE = "override_source"
 ATTR_ALL_ZONES = "all_zones"
 ATTR_ZONE_DETAILS = "zone_details"
 ATTR_WINDOWS_OPEN = "windows_open"
+
+# Settings the config entry keeps; the rest live only in GTTC's own store
+ENTRY_CONFIG_KEYS = frozenset({
+    CONF_TEMP_MIN, CONF_TEMP_MAX, CONF_AWAY_TEMP, CONF_MANUAL_OVERRIDE_MINUTES,
+    CONF_OUTDOOR_TEMP_SENSOR, CONF_COOLING_COMFORT, CONF_COOLING_AWAY_TEMP,
+    CONF_SEASONAL_RECOMMEND_HOURS, "rooms", "notify_service",
+})

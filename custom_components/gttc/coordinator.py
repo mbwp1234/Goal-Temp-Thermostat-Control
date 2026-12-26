@@ -50,6 +50,7 @@ from .const import (
     DEFAULT_TEMP_MAX,
     DEFAULT_TEMP_MIN,
     DOMAIN,
+    ENTRY_CONFIG_KEYS,
     HEAT_PUMP_RAMP_INTERVAL_MIN,
     HEAT_PUMP_RAMP_STEP,
     STARTUP_WRITE_GRACE_MIN,
@@ -88,7 +89,7 @@ from .const import (
     STORAGE_KEY,
     STORAGE_VERSION,
 )
-from .models import ManualOverride, VacationMode
+from .models import ManualOverride, VacationMode, Zone
 from .scheduler import Scheduler
 from .zone_manager import ZoneManager
 
@@ -1492,12 +1493,11 @@ class GTTCCoordinator(DataUpdateCoordinator):
             return
         if gap <= timedelta(0):
             return
-        for key in (
-            "_cooling_conditions_since",
-            "_heating_conditions_since",
-            "_last_heat_call",
-            "_last_cool_call",
-        ):
+        keys = ["_cooling_conditions_since", "_heating_conditions_since"]
+        # Outside heat/cool these are plain dates on a report, not clocks
+        if self.season == SEASON_HEAT_COOL:
+            keys += ["_last_heat_call", "_last_cool_call"]
+        for key in keys:
             stamp = getattr(self, key)
             if stamp is not None:
                 setattr(self, key, stamp + gap)
@@ -2130,6 +2130,60 @@ class GTTCCoordinator(DataUpdateCoordinator):
         """True when this entry data is what the coordinator is already using."""
         return self._live_entry_data is not None and dict(data) == self._live_entry_data
 
+    def config_error(self, updates: dict) -> tuple[str, str] | None:
+        """The setting that would end up out of range, and why; None if fine.
+
+        Checked against what the settings would be afterwards, so narrowing
+        the range cannot strand a stored temperature outside it.
+        """
+        keys = ("away_temp", "cooling_comfort", "cooling_away_temp")
+        if not any(k in updates for k in (*keys, "temp_min", "temp_max")):
+            return None
+        low = float(updates.get("temp_min", self.temp_min))
+        high = float(updates.get("temp_max", self.temp_max))
+        if low >= high:
+            return "temp_min", "temp_min must be less than temp_max"
+        ranged = "temp_min" in updates or "temp_max" in updates
+        for key in keys:
+            if key not in updates and not ranged:
+                continue
+            value = float(updates.get(key, getattr(self, key)))
+            if not low <= value <= high:
+                return key, f"{key} ({value:g}) must be within temp range ({low:g}–{high:g})"
+        return None
+
+    async def async_save_config(self, updates: dict) -> None:
+        """Apply settings now and keep them for the next start."""
+        await self.async_update_config(updates)
+        kept = {k: v for k, v in updates.items() if k in ENTRY_CONFIG_KEYS}
+        if kept:
+            # Already live here, so nothing needs rebuilding
+            self.store_entry_data(kept, reload=False)
+
+    async def async_save_zone(self, zone: Zone, *, set_active: bool = False) -> None:
+        """Add or replace a zone, live and in both places zones are kept."""
+        old = self.zone_manager.get_zone(zone.id)
+        self.zone_manager.add_zone(zone)
+        if set_active:
+            self.zone_manager.set_active_zone(zone.id)
+        # Each zone has its own sensor entity, named after it: only a new or
+        # renamed zone needs the integration rebuilt.
+        rebuild = old is None or old.name != zone.name
+        if rebuild:
+            await self.async_save()
+        else:
+            await self.async_apply()
+        self.store_entry_data({"zones": self.zone_manager.save_zones()}, reload=rebuild)
+
+    async def async_delete_zone(self, zone_id: str) -> bool:
+        """Remove a zone everywhere it is kept. False if there is no such zone."""
+        if not self.zone_manager.remove_zone(zone_id):
+            return False
+        self.forget_zone(zone_id)
+        await self.async_save()
+        self.store_entry_data({"zones": self.zone_manager.save_zones()}, reload=True)
+        return True
+
     async def async_update_config(self, updates: dict) -> None:
         """Apply a partial configuration dict to live coordinator state.
 
@@ -2265,12 +2319,13 @@ class GTTCCoordinator(DataUpdateCoordinator):
         in winter doesn't linger in the counter.
         """
         now = datetime.now(timezone.utc)
+        # Which side of the equipment last did any work. Heat/cool decides by
+        # it, and diagnostics report it in every season.
+        if self.hvac_action == HVACAction.HEATING:
+            self._last_heat_call = now
+        elif self.hvac_action == HVACAction.COOLING:
+            self._last_cool_call = now
         if self.season == SEASON_HEAT_COOL:
-            # Which side of the equipment is still doing any work
-            if self.hvac_action == HVACAction.HEATING:
-                self._last_heat_call = now
-            elif self.hvac_action == HVACAction.COOLING:
-                self._last_cool_call = now
             self._cooling_conditions_since = None
             self._heating_conditions_since = None
             self._maybe_auto_switch()

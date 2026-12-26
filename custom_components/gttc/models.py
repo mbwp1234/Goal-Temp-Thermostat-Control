@@ -59,8 +59,8 @@ class Zone:
         return {
             "id": self.id,
             "name": self.name,
-            "sensor_entities": self.sensor_entities,
-            "occupancy_sensor_entities": self.occupancy_sensor_entities,
+            "sensor_entities": list(self.sensor_entities),
+            "occupancy_sensor_entities": list(self.occupancy_sensor_entities),
             "area_id": self.area_id,
             "floor_id": self.floor_id,
             "away_temp": self.away_temp,
