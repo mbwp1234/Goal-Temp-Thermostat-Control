@@ -1,7 +1,7 @@
 """v2.5.0 audit fixes, each pinned to the failure the simulator found.
 
 Simulated against 10 days of this house's recorder data and 8 representative
-mid-Atlantic weeks; see the PR for the numbers.
+weeks of weather; see the PR for the numbers.
 """
 from __future__ import annotations
 
