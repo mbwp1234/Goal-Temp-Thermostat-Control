@@ -1,7 +1,7 @@
 """Findings from the 2026-09-29 season audit (v2.3.2).
 
 Replaying 9/24–29 against v2.3.1 showed it could no longer switch to cooling
-at all: every one of Alex's six manual switches to cool had outdoor COOLER
+at all: every one of the six manual switches to cool had outdoor COOLER
 than indoor (a heated house at 74–76° with the heat idle). The rest are the
 edges around a switch: open windows, holds that outlive their season, a mode
 changed at the wall, and a stale echo of GTTC's own write.
@@ -41,7 +41,7 @@ def _coord(season: str, indoor: float, outdoor: float, action=None):
 # ---------------------------------------------------------------------------
 
 def test_hot_house_on_a_cooler_evening_is_cooling_weather():
-    """9/29 19:03: 75.4° inside in heat mode, 70.3° out. Alex switched by hand."""
+    """9/29 19:03: 75.4° inside in heat mode, 70.3° out. Switched by hand."""
     coord = _coord(SEASON_HEATING, indoor=75.4, outdoor=70.34)
     coord._update_season_recommendation()
     assert coord._cooling_conditions_since is not None
