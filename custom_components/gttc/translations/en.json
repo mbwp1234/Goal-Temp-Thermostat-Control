@@ -1,0 +1,146 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "GTTC Setup",
+        "description": "Set up your smart thermostat with zone-aware scheduling.",
+        "data": {
+          "name": "Name",
+          "thermostat_entity": "Main Thermostat",
+          "temp_unit": "Temperature Unit",
+          "temp_min": "Minimum Temperature",
+          "temp_max": "Maximum Temperature"
+        }
+      },
+      "zones": {
+        "title": "Zone Configuration",
+        "description": "Choose how to set up your floor/room zones.",
+        "data": {
+          "zone_method": "Zone Setup Method"
+        }
+      },
+      "auto_zones": {
+        "title": "Select Areas",
+        "description": "Select Home Assistant areas to use as zones. Temperature sensors and occupancy sensors in each area will be auto-detected.",
+        "data": {
+          "selected_areas": "Areas"
+        }
+      },
+      "add_zone": {
+        "title": "Add Zone",
+        "description": "Manually add a floor or room zone.",
+        "data": {
+          "zone_name": "Zone Name",
+          "floor_id": "Floor (optional, e.g. upstairs, downstairs, main)",
+          "temp_sensors": "Temperature Sensors",
+          "occupancy_sensors": "Occupancy Sensors",
+          "zone_away_temp": "Away Temperature (optional, overrides global)",
+          "zone_occupancy_override": "Occupancy affects this zone",
+          "add_another": "Add another zone"
+        }
+      },
+      "features": {
+        "title": "Features & Settings",
+        "description": "Configure away and override settings.",
+        "data": {
+          "away_temp": "Away Temperature",
+          "manual_override_minutes": "Manual Override Duration",
+          "outdoor_temp_sensor": "Outdoor Temperature Sensor (for heat pump optimization & season detection)",
+          "cooling_comfort": "Cooling Comfort Temperature (°F when AC is running, default 74°F)",
+          "cooling_away_temp": "Cooling Away Temperature (°F when nobody is home in summer, default 76°F)",
+          "seasonal_recommend_hours": "Hours of sustained conditions before season switch is recommended (default 12h)"
+        }
+      }
+    },
+    "error": {
+      "thermostat_not_found": "Thermostat entity not found",
+      "thermostat_unavailable": "Thermostat is currently unavailable",
+      "invalid_temp_range": "Minimum temperature must be less than maximum",
+      "away_temp_out_of_range": "Must be within the minimum and maximum temperature",
+      "name_required": "Zone name is required"
+    },
+    "abort": {
+      "already_configured": "This thermostat is already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "GTTC Options",
+        "description": "Choose what to configure.",
+        "data": {
+          "action": "Action"
+        }
+      },
+      "settings": {
+        "title": "General Settings",
+        "data": {
+          "away_temp": "Away Temperature",
+          "manual_override_minutes": "Manual Override Duration (minutes)",
+          "outdoor_temp_sensor": "Outdoor Temperature Sensor",
+          "cooling_comfort": "Cooling Comfort Temperature",
+          "cooling_away_temp": "Cooling Away Temperature",
+          "seasonal_recommend_hours": "Season Switch Recommendation Threshold (hours)"
+        }
+      },
+      "manage_zones": {
+        "title": "Manage Zones",
+        "description": "Current zones: {zones}",
+        "data": {
+          "zone_action": "What would you like to do?"
+        }
+      },
+      "add_zone": {
+        "title": "Add Zone",
+        "description": "Add a new floor or room zone.",
+        "data": {
+          "zone_name": "Zone Name",
+          "floor_id": "Floor (optional, e.g. upstairs, downstairs, main)",
+          "temp_sensors": "Temperature Sensors",
+          "occupancy_sensors": "Occupancy Sensors",
+          "zone_away_temp": "Away Temperature (optional)",
+          "zone_occupancy_override": "Occupancy affects this zone",
+          "add_another": "Add another zone"
+        }
+      },
+      "select_zone_to_edit": {
+        "title": "Select Zone to Edit",
+        "description": "Choose a zone to edit its name, sensors, or settings.",
+        "data": {
+          "zone_id": "Zone"
+        }
+      },
+      "edit_zone": {
+        "title": "Edit Zone: {zone_name}",
+        "description": "Update zone settings and reassign sensors.",
+        "data": {
+          "zone_name": "Zone Name",
+          "floor_id": "Floor (optional)",
+          "temp_sensors": "Temperature Sensors",
+          "occupancy_sensors": "Occupancy Sensors",
+          "zone_away_temp": "Away Temperature (optional)",
+          "zone_occupancy_override": "Occupancy affects this zone"
+        }
+      },
+      "delete_zone": {
+        "title": "Delete Zone",
+        "description": "Select a zone to delete. This cannot be undone.",
+        "data": {
+          "zone_id": "Zone to Delete",
+          "confirm_delete": "I confirm I want to delete this zone"
+        }
+      },
+      "schedule": {
+        "title": "Schedule Configuration",
+        "description": "Use the Schedule Mode select entity and the gttc.set_schedule service to configure schedules. Presets can be activated via the climate entity's preset modes."
+      }
+    },
+    "error": {
+      "away_temp_out_of_range": "Must be within the minimum and maximum temperature",
+      "name_required": "Zone name is required"
+    },
+    "abort": {
+      "not_running": "GTTC is not running, so there is nothing to change. Check the thermostat, then try again."
+    }
+  }
+}
